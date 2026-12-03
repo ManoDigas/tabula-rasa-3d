@@ -5,7 +5,19 @@ import { createWorld } from './world.js';
 import { createCharacter } from './character.js';
 import { AIBrain, parseDrawingSubject } from './aiBrain.js';
 import { VoiceSynth } from './voice.js';
-import { TicTacToeGame, parseCellFromText, evaluateBoardSituation } from './tictactoe.js';
+import { captureVisionImage, shouldSendVision } from './scene/vision.js';
+import { createSequenceScheduler } from './scene/sequenceScheduler.js';
+import { resolveBallTarget, resolveSceneTarget } from './scene/targetResolver.js';
+import {
+  getApproachSpot as computeApproachSpot,
+  getSurfaceApproachSpot as computeSurfaceApproachSpot,
+  pickTargetPlaceableSurface as selectTargetPlaceableSurface,
+} from './scene/surfaceApproach.js';
+import { createModalsController, openModal, closeModal } from './ui/modalsController.js';
+import { BALL_COLOR_MAP, createSlashCommandHandler } from './actions/slashCommands.js';
+import { createTicTacToeController } from './actions/tictactoeController.js';
+import { createActionQueue } from './actions/actionQueue.js';
+import { TicTacToeGame, parseCellFromText } from './tictactoe.js';
 import {
   MindEngine,
   computeWorldSnapshot,
@@ -129,6 +141,7 @@ const ollamaDetectHint = document.getElementById('ollama-detect-hint');
 const ollamaModelChips = document.getElementById('ollama-model-chips');
 const autonomyModeSelect = document.getElementById('autonomy-mode-select');
 const autonomyHint = document.getElementById('autonomy-hint');
+const graphicsModeSelect = document.getElementById('graphics-mode-select');
 const apiUsageInfo = document.getElementById('api-usage-info');
 const settingsStatus = document.getElementById('settings-status');
 const btnTestSettings = document.getElementById('btn-test-settings');
@@ -473,30 +486,17 @@ function dropHeldItem(tossSpeed = 0.4) {
   dropHeldBlock(tossSpeed);
 }
 
-const BALL_COLOR_MAP = {
-  verde: '#c7e6d4',
-  rosa: '#f2d0d8',
-  azul: '#cfd9ee',
-  amarela: '#f4e7bd',
-  amarelo: '#f4e7bd',
-  roxa: '#dfd2ee',
-  roxo: '#dfd2ee',
-  lilas: '#dfd2ee',
-  lilás: '#dfd2ee',
-  branca: '#f2f1ec',
-  branco: '#f2f1ec',
-  cinza: '#d4d3ce',
-};
-
-function getSceneContext({ includeVision = false } = {}) {
+function getSceneContext({ includeVision = false, onStreamText = null } = {}) {
   const snapshot = computeWorldSnapshot(world, character, customObjects, mind);
-  if (includeVision && typeof canvas.toDataURL === 'function') {
-    try {
-      // Local-only visual context for multimodal Ollama models.
-      snapshot.visionImage = canvas.toDataURL('image/jpeg', 0.58);
-    } catch {
-      snapshot.visionImage = null;
-    }
+  if (includeVision) {
+    snapshot.visionImage = captureVisionImage(canvas, {
+      quality: 0.65,
+      maxWidth: 512,
+      renderNow: () => world.renderer.render(world.scene, world.camera),
+    });
+  }
+  if (typeof onStreamText === 'function') {
+    snapshot.onStreamText = onStreamText;
   }
   return snapshot;
 }
@@ -509,91 +509,111 @@ function setLivingMood(nextMood, intensity = 0.85, triggerVisual = false) {
   return finalMood;
 }
 
+const LIGHT_MODE_KEY = 'tabula_rasa_light_mode_v1';
+let lightModeEnabled = false;
+try {
+  lightModeEnabled = localStorage.getItem(LIGHT_MODE_KEY) === '1';
+} catch {
+  lightModeEnabled = false;
+}
+
+function applyGraphicsMode(isLight) {
+  lightModeEnabled = Boolean(isLight);
+  try {
+    localStorage.setItem(LIGHT_MODE_KEY, lightModeEnabled ? '1' : '0');
+  } catch {
+    // ignore storage errors
+  }
+  if (graphicsModeSelect) {
+    graphicsModeSelect.value = lightModeEnabled ? 'light' : 'auto';
+  }
+  if (lightModeEnabled) {
+    qualityScale = 0.68;
+    world.setAdaptiveQuality(0.68);
+  } else {
+    qualityScale = 1.0;
+    world.setAdaptiveQuality(1.0);
+  }
+}
+
+let lastAiFallbackError = '';
+
 function updateHUD() {
   const m = brain.memory;
   const mood = character.getMood();
   charNameLabel.textContent = m.name || '???';
   moodLabel.textContent = MOOD_PT[mood] || mood;
   moodDot.dataset.mood = mood;
-  providerBadge.textContent = PROVIDER_LABELS[brain.settings.provider] || 'Offline';
+  const baseLabel = PROVIDER_LABELS[brain.settings.provider] || 'Offline';
+  const hasErr = brain.settings.provider !== 'offline' && Boolean(lastAiFallbackError);
+  providerBadge.textContent = hasErr ? `${baseLabel} ⚠` : baseLabel;
+  btnSettings.classList.toggle('has-warning', hasErr);
+  btnSettings.title = hasErr
+    ? `Erro na IA (${lastAiFallbackError}) — usando fallback offline. Clique para configurar.`
+    : 'Configurar Cérebro da IA';
 }
 
-function renderMemoryModal() {
-  const m = brain.memory;
-  memHerName.textContent = m.name || 'nenhum';
-  memUserName.textContent = m.userName || 'desconhecido';
-  if (memTttScore) {
-    const gs = m.gameStats || { playerWins: 0, aiWins: 0, draws: 0 };
-    memTttScore.textContent = `${gs.playerWins} × ${gs.aiWins}`;
-    memTttScore.title = `Você ${gs.playerWins} × ${gs.aiWins} Ela (${gs.draws} empate${gs.draws === 1 ? '' : 's'})`;
-  }
-  if (memLastDrawing) {
-    memLastDrawing.textContent = m.lastDrawing?.title || 'em branco';
-  }
+const modals = createModalsController({
+  elements: {
+    memHerName,
+    memUserName,
+    memTttScore,
+    memLastDrawing,
+    memAffectionVal,
+    memAffectionBar,
+    memCuriosityVal,
+    memCuriosityBar,
+    memGrudgeVal,
+    memGrudgeBar,
+    memGrudgeReason,
+    episodeList,
+    lettersList,
+    lettersEmpty,
+    historyLog,
+    sceneModal,
+    sceneTttStatus,
+    btnSceneClearTtt,
+    btnSceneStartTtt,
+    sceneObjCount,
+    btnSceneRemoveBalls,
+    btnSceneRemoveAll,
+    btnSceneAddBall,
+    btnSceneRestoreDefaults,
+    sceneObjectsList,
+    sceneEmptyHint,
+    ollamaModelChips,
+    ollamaDetectHint,
+    ollamaUrlInput,
+    ollamaModelInput,
+    apiUsageInfo,
+    providerSelect,
+    apiKeyInput,
+    apiKeyGroup,
+    apiKeyLabel,
+    cloudModelInput,
+    modelGroup,
+    modelHint,
+    ollamaGroup,
+    autonomyModeSelect,
+    autonomyHint,
+    settingsStatus,
+  },
+  brain,
+  mind,
+  world,
+  ttt,
+  getCustomObjects: () => customObjects,
+  onRemoveObject: (id) => safeRemoveSceneObject(id),
+});
 
-  const affPct = Math.max(0, Math.min(100, ((m.affection + 10) / 30) * 100));
-  memAffectionVal.textContent = `${m.affection > 0 ? '+' : ''}${m.affection}`;
-  memAffectionBar.style.width = `${affPct}%`;
-
-  const curPct = Math.round(mind.curiosity * 100);
-  if (memCuriosityVal) memCuriosityVal.textContent = `${curPct}%`;
-  if (memCuriosityBar) memCuriosityBar.style.width = `${curPct}%`;
-
-  const grudgePct = Math.max(0, Math.min(100, (m.grudge / 10) * 100));
-  memGrudgeVal.textContent = `${m.grudge}/10`;
-  memGrudgeBar.style.width = `${grudgePct}%`;
-
-  if (m.grudge >= 3) {
-    memGrudgeReason.textContent = m.grudgeReason
-      ? `com rancor (${m.grudgeReason}).`
-      : 'com rancor agora.';
-    memGrudgeReason.classList.remove('hidden');
-  } else {
-    memGrudgeReason.classList.add('hidden');
-  }
-
-  episodeList.innerHTML = '';
-  for (const ep of [...m.episodes].reverse().slice(0, 10)) {
-    const li = document.createElement('li');
-    li.textContent = `• ${ep.text}`;
-    episodeList.appendChild(li);
-  }
-
-  lettersList.innerHTML = '';
-  if (m.letters.length === 0) {
-    lettersEmpty.classList.remove('hidden');
-  } else {
-    lettersEmpty.classList.add('hidden');
-    for (const l of [...m.letters].reverse()) {
-      const li = document.createElement('li');
-      li.innerHTML = `<strong>de: ${escapeHtml(l.sender)}</strong>
-        <div class="letter-item-body">"${escapeHtml(l.body)}"</div>
-        <div class="letter-item-reply">→ ${escapeHtml(l.reaction)}</div>`;
-      lettersList.appendChild(li);
-    }
-  }
-
-  historyLog.innerHTML = '';
-  if (m.history.length === 0) {
-    historyLog.innerHTML = '<div class="muted">nada ainda.</div>';
-  } else {
-    for (const h of m.history.slice(-22)) {
-      const div = document.createElement('div');
-      div.className = `history-item ${h.role}`;
-      const who = h.role === 'user' ? m.userName || 'você' : m.name || '???';
-      div.textContent = `${who}: ${h.text}`;
-      historyLog.appendChild(div);
-    }
-    historyLog.scrollTop = historyLog.scrollHeight;
-  }
-}
-
-function escapeHtml(s) {
-  return String(s)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
-}
+const {
+  renderMemoryModal,
+  renderSceneModal,
+  detectAndRenderOllamaModels,
+  syncSettingsForm,
+  updateProviderFields,
+  readSettingsFromForm,
+} = modals;
 
 // --- Living Autonomous Cognitive Director (Faithful to Moopy's "counting things.") ---
 // Combines zero-cost local MindEngine (curiosity projects, mood inertia, counting, stacking)
@@ -603,7 +623,9 @@ let isBusyTalking = false;
 let isDeliveringLetter = false;
 let activeThinkingPulseSeq = 0;
 let lastSpontaneousSpeechAt = 0;
-let activeSequenceId = 0;
+const seqScheduler = createSequenceScheduler();
+const scheduleSeq = (fn, ms) => seqScheduler.schedule(ms, fn);
+let activeSequenceId = seqScheduler.getSeq();
 let thoughtPulseSeq = 0;
 let activeCountDisruptionHandler = null;
 let lastCountDisruptedAt = 0;
@@ -615,13 +637,35 @@ let tttRecoveryTimer = 0;
 let activeTargetPropId = null;
 let autonomyDecisionInFlight = false;
 
+const QUICK_GESTURE_ACTIONS = new Set(['hop', 'spin', 'wave', 'turn_away']);
+const actionQueue = createActionQueue({
+  getSeq: () => activeSequenceId,
+  schedule: (fn, ms, seq) => seqScheduler.schedule(ms, fn, seq),
+  isStepDone: (step, elapsed) => {
+    if (QUICK_GESTURE_ACTIONS.has(step.action)) {
+      return !character.isMoving() && elapsed >= 850;
+    }
+    if (step.action === 'point_at') {
+      return elapsed >= 2950;
+    }
+    return !character.isMoving() && !mind.currentProject && !heldBlockId && !heldBallId && elapsed >= 650;
+  },
+  runStep: (step) => {
+    executeRequestedAction(step.action, step.moveTo || null, step.actionArg || null);
+  },
+  onPlanComplete: () => {
+    autonomyCooldown = Math.max(autonomyCooldown, 6.5);
+  },
+});
+
 // Track viewer presence so cloud API pulses automatically pause when user steps away!
 ['pointerdown', 'keydown', 'wheel'].forEach((evt) => {
   window.addEventListener(evt, () => mind.markUserActivity(), { passive: true });
 });
 
 function cancelLivingSequence(dropItem = true, standUp = true) {
-  activeSequenceId += 1;
+  activeSequenceId = seqScheduler.cancelAll();
+  actionQueue.clear();
   thoughtPulseSeq += 1;
   activeCountDisruptionHandler = null;
   activeTargetPropId = null;
@@ -644,6 +688,9 @@ function cancelLivingSequence(dropItem = true, standUp = true) {
     character.setHoldingItem(null);
   }
   character.setPeekingDown(false);
+  character.setCrouching(false);
+  character.setRunning(false);
+  character.pointAt(null);
   character.setHandsTucked(false);
   character.setWatchTarget(null);
   character.setSpeedMultiplier(1.0);
@@ -656,45 +703,7 @@ function cancelLivingSequence(dropItem = true, standUp = true) {
  * - Other props / balls / blocks: nearest unobstructed side from her current position
  */
 function getApproachSpot(prop) {
-  const charPos = character.getPosition();
-  const standDist = prop.isBall
-    ? 0.66
-    : prop.isBlock
-      ? prop.radius + 0.48
-      : prop.radius + 0.44;
-
-  let dirX;
-  let dirZ;
-
-  if (prop.frontDir) {
-    dirX = prop.frontDir.x;
-    dirZ = prop.frontDir.z;
-  } else {
-    const dx = charPos.x - prop.x;
-    const dz = charPos.z - prop.z;
-    const len = Math.hypot(dx, dz);
-    if (len > 0.12) {
-      dirX = dx / len;
-      dirZ = dz / len;
-    } else {
-      const toCenterLen = Math.hypot(-prop.x, -prop.z) || 1;
-      dirX = -prop.x / toCenterLen;
-      dirZ = -prop.z / toCenterLen;
-    }
-  }
-
-  let tx = prop.x + dirX * standDist;
-  let tz = prop.z + dirZ * standDist;
-
-  // If approaching a perimeter rock from outside would hit the rim, pull cleanly inward toward center
-  const maxR = world.platformRadius - 1.15;
-  if (Math.hypot(tx, tz) > maxR) {
-    const cLen = Math.hypot(-prop.x, -prop.z) || 1;
-    tx = prop.x + (-prop.x / cLen) * standDist;
-    tz = prop.z + (-prop.z / cLen) * standDist;
-  }
-
-  return { x: tx, z: tz };
+  return computeApproachSpot(prop, character.getPosition(), world.platformRadius);
 }
 
 function maybeRarePropMutter(prop, seq, allowSpeech = true) {
@@ -702,7 +711,7 @@ function maybeRarePropMutter(prop, seq, allowSpeech = true) {
   const nowSec = performance.now() / 1000;
   if (speechTimer > 0 || nowSec - lastSpontaneousSpeechAt < 20 || Math.random() >= 0.22) return;
 
-  setTimeout(() => {
+  scheduleSeq(() => {
     if (seq !== activeSequenceId || isBusyTalking || isDeliveringLetter) return;
     const mutter = brain.getRarePropMutter(prop);
     lastSpontaneousSpeechAt = performance.now() / 1000;
@@ -719,64 +728,11 @@ function maybeRarePropMutter(prop, seq, allowSpeech = true) {
 }
 
 function getSurfaceApproachSpot(surface) {
-  const charPos = character.getPosition();
-  const px = surface.placeX ?? surface.x;
-  const pz = surface.placeZ ?? surface.z;
-
-  let dirX;
-  let dirZ;
-  let standDist;
-
-  if (surface.kind === 'bench' && surface.propEntry?.frontDir) {
-    dirX = surface.propEntry.frontDir.x;
-    dirZ = surface.propEntry.frontDir.z;
-    standDist = 0.88;
-  } else if (surface.kind === 'mailbox' && surface.propEntry?.frontDir) {
-    dirX = surface.propEntry.frontDir.x;
-    dirZ = surface.propEntry.frontDir.z;
-    standDist = 0.84;
-  } else {
-    standDist =
-      surface.kind === 'block'
-        ? (surface.halfW || 0.23) + 0.54
-        : (surface.radius || 0.30) + 0.56;
-    const dx = charPos.x - px;
-    const dz = charPos.z - pz;
-    const len = Math.hypot(dx, dz);
-    if (len > 0.12) {
-      dirX = dx / len;
-      dirZ = dz / len;
-    } else {
-      const cLen = Math.hypot(-px, -pz) || 1;
-      dirX = -px / cLen;
-      dirZ = -pz / cLen;
-    }
-  }
-
-  let tx = px + dirX * standDist;
-  let tz = pz + dirZ * standDist;
-  const maxR = world.platformRadius - 1.15;
-  if (Math.hypot(tx, tz) > maxR) {
-    const cLen = Math.hypot(-px, -pz) || 1;
-    tx = px + (-px / cLen) * standDist;
-    tz = pz + (-pz / cLen) * standDist;
-  }
-  return { x: tx, z: tz };
+  return computeSurfaceApproachSpot(surface, character.getPosition(), world.platformRadius);
 }
 
 function pickTargetPlaceableSurface({ forType = 'ball', excludeId = null, preferredKind = null } = {}) {
-  const candidates = world.getPlaceableSurfaces({ forType, excludeId, maxTopY: 1.56 });
-  if (candidates.length === 0) return null;
-  if (preferredKind) {
-    const filtered = candidates.filter((c) => c.kind === preferredKind);
-    if (filtered.length > 0) {
-      return filtered[Math.floor(Math.random() * filtered.length)];
-    }
-  }
-  // Prefer blocks, wooden bench, and mailbox over perimeter rocks for great visual readability!
-  const prime = candidates.filter((c) => c.kind === 'block' || c.kind === 'bench' || c.kind === 'mailbox');
-  const pool = prime.length > 0 && Math.random() < 0.85 ? prime : candidates;
-  return pool[Math.floor(Math.random() * pool.length)];
+  return selectTargetPlaceableSurface(world, { forType, excludeId, preferredKind });
 }
 
 /**
@@ -844,7 +800,7 @@ function placeHeldBallOntoSurface(ballId, initialSurface, seq, options = {}) {
     character.lookAt(px, pz);
     character.setWatchTarget({ x: px, y: liveSurf.topY + ballState.r, z: pz });
 
-    setTimeout(() => {
+    scheduleSeq(() => {
       if (seq !== activeSequenceId || heldBallId !== ballId) return;
       const curBall = world.getBallState(ballId);
       const curSurf = world.getSupportSurfaces().find((s) => s.id === liveSurf.id);
@@ -869,7 +825,7 @@ function placeHeldBallOntoSurface(ballId, initialSurface, seq, options = {}) {
         duration: 0.68,
       });
 
-      setTimeout(() => {
+      scheduleSeq(() => {
         if (seq !== activeSequenceId || heldBallId !== ballId) return;
         const releaseBallState = world.getBallState(ballId);
         if (!releaseBallState || !world.hasProp(curSurf.id)) {
@@ -894,7 +850,7 @@ function placeHeldBallOntoSurface(ballId, initialSurface, seq, options = {}) {
         saveBallsTimer = 2.0;
 
         // Observe whether it settled stably on top of the surface!
-        setTimeout(() => {
+        scheduleSeq(() => {
           if (seq !== activeSequenceId) return;
           const settledBall = world.getBallState(ballId);
           const balanced =
@@ -933,11 +889,12 @@ function placeHeldBallOntoSurface(ballId, initialSurface, seq, options = {}) {
 }
 
 function runPlaceBallOnSurfaceProject(seq, options = {}) {
-  const { preferredKind = null, requestedByUser = false } = options;
+  const { preferredKind = null, ballTargetHint = null, requestedByUser = false } = options;
   if (seq !== activeSequenceId || isBusyTalking || isDeliveringLetter || brain.memory.grudge >= 3) return;
 
   const freeBalls = world.getBalls().filter((b) => !b.held);
   if (freeBalls.length === 0) {
+    mind.recordActionOutcome('place_ball_on_surface', 'failed', 'não tinha nenhuma bola livre na plataforma');
     mind.completeProject('place_ball_on_surface');
     if (requestedByUser) {
       say('não tem nenhuma bola aqui. usa /bola.', { mood: 'confused', duration: 3.4, recordInHistory: true });
@@ -945,13 +902,13 @@ function runPlaceBallOnSurfaceProject(seq, options = {}) {
     return;
   }
 
-  // Prefer a ball on the floor (or one not already on the requested surface kind)
+  // Prefer a ball matching targetHint/color, or on the floor (or not already on the requested surface kind)
   const groundBalls = freeBalls.filter((b) => !b.restingOn || (preferredKind && b.restingOn !== preferredKind));
   const pool = groundBalls.length > 0 ? groundBalls : freeBalls;
   const charPos = character.getPosition();
-  const chosenBall = [...pool].sort(
-    (a, b) => Math.hypot(a.x - charPos.x, a.z - charPos.z) - Math.hypot(b.x - charPos.x, b.z - charPos.z)
-  )[0];
+  const chosenBall =
+    (ballTargetHint ? resolveBallTarget(freeBalls, ballTargetHint, charPos) : null) ||
+    resolveBallTarget(pool, null, charPos);
 
   const targetSurface = pickTargetPlaceableSurface({
     forType: 'ball',
@@ -959,6 +916,9 @@ function runPlaceBallOnSurfaceProject(seq, options = {}) {
     preferredKind,
   });
   if (!targetSurface) {
+    mind.recordActionOutcome('place_ball_on_surface', 'failed', 'não achei nenhum lugar livre pra apoiar a bola', {
+      target: preferredKind || chosenBall.label,
+    });
     mind.completeProject('place_ball_on_surface');
     if (requestedByUser) {
       say('não achei nenhum lugar livre pra apoiar a bola.', { mood: 'confused', duration: 3.6, recordInHistory: true });
@@ -976,6 +936,14 @@ function runPlaceBallOnSurfaceProject(seq, options = {}) {
     preferredKind,
     requestedByUser,
     onPlaceComplete: (balanced) => {
+      mind.recordActionOutcome(
+        'place_ball_on_surface',
+        balanced ? 'succeeded' : 'failed',
+        balanced
+          ? `equilibrou ${chosenBall.label || 'a bola'} em cima de ${targetSurface.label}`
+          : `${chosenBall.label || 'a bola'} escorregou de cima de ${targetSurface.label}`,
+        { target: targetSurface.label }
+      );
       mind.completeProject('place_ball_on_surface');
       autonomyCooldown = 6.5 + Math.random() * 3.5;
       if (!requestedByUser && seq === activeSequenceId && !isBusyTalking && !isDeliveringLetter && brain.memory.grudge < 3) {
@@ -1025,7 +993,7 @@ function performBallInteraction(prop, seq, options = {}) {
 
   const pauseMs = forceAction ? 360 : 680;
 
-  setTimeout(() => {
+  scheduleSeq(() => {
     if (seq !== activeSequenceId || isBusyTalking || isDeliveringLetter) return;
     const liveBall = world.getBallState(prop.id);
     if (!liveBall || liveBall.held) {
@@ -1068,7 +1036,7 @@ function performBallInteraction(prop, seq, options = {}) {
         hands: 'both',
         duration: 0.60,
       });
-      setTimeout(() => {
+      scheduleSeq(() => {
         if (seq !== activeSequenceId || isBusyTalking || isDeliveringLetter) return;
         const pickBall = world.getBallState(prop.id);
         if (!pickBall || pickBall.held) return;
@@ -1110,10 +1078,10 @@ function performBallInteraction(prop, seq, options = {}) {
           const lookZ = Math.random() < 0.55 ? world.camera.position.z * 0.45 : 0;
           character.lookAt(lookX, lookZ);
 
-          setTimeout(() => {
+          scheduleSeq(() => {
             if (seq !== activeSequenceId || heldBallId !== pickBall.id) return;
             character.reachOut({ height: 'mid', hands: 'both', duration: 0.54 });
-            setTimeout(() => {
+            scheduleSeq(() => {
               if (seq !== activeSequenceId || heldBallId !== pickBall.id) return;
               const yaw = character.getYaw();
               const tossSpeed = 2.5 + Math.random() * 1.4;
@@ -1142,7 +1110,7 @@ function performBallInteraction(prop, seq, options = {}) {
       } else {
         character.kickPose();
       }
-      setTimeout(() => {
+      scheduleSeq(() => {
         if (seq !== activeSequenceId || isBusyTalking || isDeliveringLetter) return;
         const kickTarget = world.getBallState(prop.id);
         if (!kickTarget || kickTarget.held) return;
@@ -1185,7 +1153,7 @@ function performBallInteraction(prop, seq, options = {}) {
         hands: 'right',
         duration: 0.64,
       });
-      setTimeout(() => {
+      scheduleSeq(() => {
         if (seq !== activeSequenceId || isBusyTalking || isDeliveringLetter) return;
         const tapTarget = world.getBallState(prop.id);
         if (!tapTarget || tapTarget.held) return;
@@ -1237,7 +1205,7 @@ function performBlockInteraction(prop, seq, options = {}) {
 
   const pauseMs = forceAction ? 360 : 760;
 
-  setTimeout(() => {
+  scheduleSeq(() => {
     if (seq !== activeSequenceId || isBusyTalking || isDeliveringLetter) return;
     const liveBlk = forceAction === 'knock' ? world.getBlockState(prop.id) || world.getTopBlockOfStack(prop.id) : world.getTopBlockOfStack(prop.id);
     if (!liveBlk || liveBlk.held) {
@@ -1277,7 +1245,7 @@ function performBlockInteraction(prop, seq, options = {}) {
     if (action === 'stack' || action === 'carry' || action === 'bring' || action === 'gather_mailbox') {
       // Reach with BOTH floating hands to the cube's exact height and lift it cleanly!
       character.reachOut({ height: reachH, targetY: liveBlk.y, hands: 'both', duration: 0.64 });
-      setTimeout(() => {
+      scheduleSeq(() => {
         if (seq !== activeSequenceId || isBusyTalking || isDeliveringLetter) return;
         const pickBlk = world.getBlockState(liveBlk.id);
         if (!pickBlk || pickBlk.held) return;
@@ -1290,16 +1258,22 @@ function performBlockInteraction(prop, seq, options = {}) {
         voice.playChime('pop');
 
         if (action === 'stack') {
-          // Prefer completing an existing 2-high stack into a 3-high tower, else pick any free ground block
+          // Prefer stacking onto the tallest existing tower (up to all 5 blocks!), else pick any free ground block
           const candidates = world
             .getBlocks()
             .filter((b) => b.id !== pickBlk.id && !b.held)
             .map((b) => world.getTopBlockOfStack(b.id))
             .filter((b, idx, arr) => b && b.id !== pickBlk.id && !b.held && arr.findIndex((x) => x?.id === b.id) === idx);
-          const stackable = candidates.filter((b) => b.y < 0.95);
-          const taller = stackable.filter((b) => b.y > (b.halfS || 0.23) + 0.16);
-          const pool = taller.length > 0 ? taller : stackable.length > 0 ? stackable : candidates;
-          const targetBlk = pool[Math.floor(Math.random() * pool.length)] || null;
+          const stackable = candidates.filter((b) => b.y < 1.38);
+          const taller = stackable
+            .filter((b) => b.y > (b.halfS || 0.12) + 0.14)
+            .sort((a, b) => b.y - a.y);
+          const targetBlk =
+            taller[0] ||
+            (stackable.length > 0
+              ? stackable[Math.floor(Math.random() * stackable.length)]
+              : candidates[0]) ||
+            null;
 
           if (targetBlk) {
             activeTargetPropId = targetBlk.id;
@@ -1317,12 +1291,12 @@ function performBlockInteraction(prop, seq, options = {}) {
               character.lookAt(destTop.x, destTop.z);
               character.setWatchTarget({ x: destTop.x, y: destTop.y + 0.35, z: destTop.z });
 
-              setTimeout(() => {
+              scheduleSeq(() => {
                 if (seq !== activeSequenceId || heldBlockId !== pickBlk.id) return;
                 const placeH = destTop.y > 0.5 ? 'high' : 'mid';
                 const targetStackY = destTop.y + destTop.halfS + pickBlk.halfS;
                 character.reachOut({ height: placeH, targetY: targetStackY, hands: 'both', duration: 0.62 });
-                setTimeout(() => {
+                scheduleSeq(() => {
                   if (seq !== activeSequenceId || heldBlockId !== pickBlk.id) return;
                   const liveDest = world.getTopBlockOfStack(targetBlk.id);
                   if (liveDest && !liveDest.held && liveDest.id !== pickBlk.id) {
@@ -1345,11 +1319,11 @@ function performBlockInteraction(prop, seq, options = {}) {
                     watchingBlockId = pickBlk.id;
                     watchClearTimer = 2.2;
                     if (onStackComplete) {
-                      setTimeout(() => {
+                      scheduleSeq(() => {
                         if (seq === activeSequenceId) onStackComplete();
                       }, 420);
                     } else {
-                      setTimeout(() => {
+                      scheduleSeq(() => {
                         if (seq !== activeSequenceId) return;
                         const snap = getSceneContext();
                         if (snap.maxTowerHeight >= 2) {
@@ -1434,10 +1408,10 @@ function performBlockInteraction(prop, seq, options = {}) {
             character.lookAt(world.camera.position.x, world.camera.position.z);
           }
 
-          setTimeout(() => {
+          scheduleSeq(() => {
             if (seq !== activeSequenceId || heldBlockId !== pickBlk.id) return;
             character.reachOut({ height: 'low', hands: 'both', duration: 0.62 });
-            setTimeout(() => {
+            scheduleSeq(() => {
               if (seq !== activeSequenceId || heldBlockId !== pickBlk.id) return;
               const yaw = character.getYaw();
               heldBlockId = null;
@@ -1454,7 +1428,7 @@ function performBlockInteraction(prop, seq, options = {}) {
               watchingBlockId = pickBlk.id;
               watchClearTimer = 2.0;
               if (onCarryComplete) {
-                setTimeout(() => {
+                scheduleSeq(() => {
                   if (seq === activeSequenceId) onCarryComplete();
                 }, 420);
               } else {
@@ -1467,7 +1441,7 @@ function performBlockInteraction(prop, seq, options = {}) {
     } else if (action === 'knock') {
       // Deliberate two-hand push knocking the block / tower over!
       character.reachOut({ height: reachH, hands: 'both', duration: 0.66 });
-      setTimeout(() => {
+      scheduleSeq(() => {
         if (seq !== activeSequenceId || isBusyTalking || isDeliveringLetter) return;
         const curBlk = world.getBlockState(liveBlk.id);
         if (!curBlk || curBlk.held) return;
@@ -1500,7 +1474,7 @@ function performBlockInteraction(prop, seq, options = {}) {
       // Playful right-hand poke/nudge!
       const wasStacked = liveBlk.y > liveBlk.halfS + 0.15;
       character.reachOut({ height: reachH, hands: 'right', duration: 0.68 });
-      setTimeout(() => {
+      scheduleSeq(() => {
         if (seq !== activeSequenceId || isBusyTalking || isDeliveringLetter) return;
         const curBlk = world.getBlockState(liveBlk.id);
         if (!curBlk || curBlk.held) return;
@@ -1557,23 +1531,23 @@ function performPropInteraction(prop, seq, options = {}) {
   character.setHandsTucked(true);
   character.setPeekingDown(Boolean(prop.isRock));
 
-  setTimeout(() => {
+  scheduleSeq(() => {
     if (seq !== activeSequenceId || isBusyTalking || isDeliveringLetter) return;
     character.setPeekingDown(false);
     character.setHandsTucked(false);
 
     if (prop.id === 'orb') {
       character.reachOut({ height: 'high', hands: 'right', duration: 0.72 });
-      setTimeout(() => {
+      scheduleSeq(() => {
         if (seq !== activeSequenceId || isBusyTalking || isDeliveringLetter) return;
         world.interactWithProp('orb');
         voice.playChime('pop');
         character.setWatchTarget({ x: prop.x, y: 1.62, z: prop.z });
-        setTimeout(() => {
+        scheduleSeq(() => {
           if (seq !== activeSequenceId) return;
           character.setWatchTarget({ x: prop.x, y: 1.20, z: prop.z });
         }, 520);
-        setTimeout(() => {
+        scheduleSeq(() => {
           if (seq !== activeSequenceId) return;
           character.setWatchTarget(null);
         }, 1400);
@@ -1581,12 +1555,12 @@ function performPropInteraction(prop, seq, options = {}) {
       }, 220);
     } else if (prop.id === 'mailbox') {
       character.reachOut({ height: 'high', hands: 'right', duration: 0.72 });
-      setTimeout(() => {
+      scheduleSeq(() => {
         if (seq !== activeSequenceId || isBusyTalking || isDeliveringLetter) return;
         world.interactWithProp('mailbox'); // Swings hinged front door OPEN!
         voice.playChime('pop');
         character.setHandsTucked(true);
-        setTimeout(() => {
+        scheduleSeq(() => {
           if (seq !== activeSequenceId) return;
           character.setHandsTucked(false);
           character.setWatchTarget(null);
@@ -1595,11 +1569,11 @@ function performPropInteraction(prop, seq, options = {}) {
       }, 220);
     } else if (prop.isRock) {
       character.reachOut({ height: 'low', hands: 'both', duration: 0.80 });
-      setTimeout(() => {
+      scheduleSeq(() => {
         if (seq !== activeSequenceId || isBusyTalking || isDeliveringLetter) return;
         world.interactWithProp(prop.id);
         voice.playChime('pop');
-        setTimeout(() => {
+        scheduleSeq(() => {
           if (seq !== activeSequenceId) return;
           character.setWatchTarget(null);
         }, 1100);
@@ -1612,21 +1586,21 @@ function performPropInteraction(prop, seq, options = {}) {
       mind.observeEvent('she_sat_on_bench', 'ela sentou no banco de madeira');
     } else if (prop.id === 'music_box') {
       character.reachOut({ height: 'low', hands: 'right', duration: 0.68 });
-      setTimeout(() => {
+      scheduleSeq(() => {
         if (seq !== activeSequenceId || isBusyTalking || isDeliveringLetter) return;
         if (!world.getMusicBoxState().playing) {
           startMusicBoxExperience(false);
         } else {
           character.curiousNod();
         }
-        setTimeout(() => {
+        scheduleSeq(() => {
           if (seq !== activeSequenceId) return;
           character.setWatchTarget(null);
         }, 1000);
       }, 220);
     } else {
       character.curiousNod();
-      setTimeout(() => {
+      scheduleSeq(() => {
         if (seq !== activeSequenceId) return;
         character.setWatchTarget(null);
       }, 1100);
@@ -1643,6 +1617,11 @@ function walkToProp(prop, interactOnArrive = true, customArrive = null, options 
   character.setPeekingDown(false);
   character.setHandsTucked(false);
   character.setWatchTarget({ x: prop.x, y: prop.touchHeight ?? 0.6, z: prop.z });
+  // Naturally break into a cute jog when heading to a distant object (and not carrying anything heavy!)
+  const distToSpot = Math.hypot(spot.x - character.getPosition().x, spot.z - character.getPosition().z);
+  if (!heldBlockId && !heldBallId && brain.memory.grudge < 3 && distToSpot > 4.6) {
+    character.setRunning(true);
+  }
   character.walkTo(spot.x, spot.z, () => {
     if (seq !== activeSequenceId || !world.hasProp(prop.id)) {
       if (activeTargetPropId === prop.id) activeTargetPropId = null;
@@ -1666,6 +1645,11 @@ function executeRequestedAction(action, moveTo, actionArg = null) {
   const validation = brain.validateAction(action, actionArg, getSceneContext());
   if (!validation.ok) {
     console.debug('Ação ignorada pelo guardião do mundo:', validation.reason);
+    if (action) {
+      mind.recordActionOutcome(action, 'failed', validation.reason || 'ação indisponível na cena', {
+        target: actionArg,
+      });
+    }
     applyMoveAction(moveTo);
     return;
   }
@@ -1703,6 +1687,40 @@ function executeRequestedAction(action, moveTo, actionArg = null) {
     return;
   }
 
+  if (action === 'point_at') {
+    const resolved = resolveSceneTarget(
+      { props: world.props, blocks: world.getBlocks(), balls: world.getBalls() },
+      actionArg,
+      charPos
+    );
+    if (resolved) {
+      if (character.isSitting()) character.setSitting(false);
+      character.pointAt({ x: resolved.x, y: resolved.y, z: resolved.z }, 2.8);
+      mind.recordActionOutcome('point_at', 'succeeded', `apontou para ${resolved.label}`, {
+        target: resolved.label,
+      });
+      scheduleSeq(() => {
+        if (seq !== activeSequenceId || isBusyTalking) return;
+        character.setWatchTarget(null);
+        character.lookAt(world.camera.position.x, world.camera.position.z);
+      }, 2850);
+    } else {
+      mind.recordActionOutcome('point_at', 'failed', 'não encontrou esse objeto na plataforma', {
+        target: actionArg,
+      });
+    }
+    return;
+  }
+  if (action === 'admire_object') {
+    autonomyCooldown = 12;
+    runAdmireObjectProject(seq, { requestedByUser: true, targetHint: actionArg || null });
+    return;
+  }
+  if (action === 'run_around') {
+    autonomyCooldown = 10;
+    runPlayfulJogProject(seq, { requestedByUser: true });
+    return;
+  }
   if (action === 'hop') {
     if (character.isSitting()) character.setSitting(false);
     character.lookAt(world.camera.position.x, world.camera.position.z);
@@ -1759,7 +1777,7 @@ function executeRequestedAction(action, moveTo, actionArg = null) {
       if (seq !== activeSequenceId) return;
       character.lookAt(Math.cos(edgeAngle) * (edgeR + 3), Math.sin(edgeAngle) * (edgeR + 3));
       character.setPeekingDown(true);
-      setTimeout(() => {
+      scheduleSeq(() => {
         if (seq !== activeSequenceId) return;
         character.setPeekingDown(false);
         character.setSpeedMultiplier(1.0);
@@ -1768,7 +1786,10 @@ function executeRequestedAction(action, moveTo, actionArg = null) {
     return;
   }
   if (action === 'stack_blocks') {
-    runBuildTowerProject(seq, { requestedByUser: true });
+    runBuildTowerProject(seq, {
+      requestedByUser: true,
+      stackSpec: actionArg || 'all',
+    });
     return;
   }
   if (action === 'knock_blocks' || action === 'bring_block') {
@@ -1785,25 +1806,37 @@ function executeRequestedAction(action, moveTo, actionArg = null) {
     }
   }
   if (action === 'place_ball_on_surface') {
+    const [surfaceKind, ballColor] = String(actionArg || '').split('|');
     autonomyCooldown = 14;
-    runPlaceBallOnSurfaceProject(seq, { preferredKind: actionArg || null, requestedByUser: true });
+    runPlaceBallOnSurfaceProject(seq, {
+      preferredKind: surfaceKind || null,
+      ballTargetHint: ballColor ? `ball:${ballColor}` : null,
+      requestedByUser: true,
+    });
     return;
   }
   if (action === 'kick_ball' || action === 'carry_ball') {
-    const freeBalls = world.getBalls().filter((b) => !b.held);
-    if (freeBalls.length > 0) {
-      // Pick the nearest ball to her
-      const nearest = [...freeBalls].sort(
-        (a, b) => Math.hypot(a.x - charPos.x, a.z - charPos.z) - Math.hypot(b.x - charPos.x, b.z - charPos.z)
-      )[0];
+    const chosenBall = resolveBallTarget(world.getBalls(), actionArg || null, charPos);
+    if (chosenBall) {
       autonomyCooldown = 12;
-      walkToProp(nearest.propEntry, true, null, {
+      walkToProp(chosenBall.propEntry, true, null, {
         allowSpeech: false,
         forceAction: action === 'kick_ball' ? 'kick' : 'carry',
         kickTowardCamera: action === 'kick_ball',
       });
+      mind.recordActionOutcome(
+        action,
+        'succeeded',
+        action === 'kick_ball'
+          ? `foi chutar ${chosenBall.label || 'a bola'}`
+          : `foi pegar ${chosenBall.label || 'a bola'}`,
+        { target: chosenBall.label || chosenBall.id }
+      );
       return;
     }
+    mind.recordActionOutcome(action, 'failed', 'não tinha nenhuma bola livre na plataforma', {
+      target: actionArg,
+    });
   }
   if (action === 'poke_orb') {
     const orb = world.props.find((p) => p.id === 'orb');
@@ -1823,7 +1856,15 @@ function executeRequestedAction(action, moveTo, actionArg = null) {
   }
   if (action === 'count_things') {
     autonomyCooldown = 14;
-    runCountThingsProject(seq, { requestedByUser: true });
+    const target = ['blocks', 'rocks', 'balls', 'all'].includes(actionArg)
+      ? actionArg
+      : actionArg === 'blocks_only'
+        ? 'blocks'
+        : 'all';
+    runCountThingsProject(seq, {
+      requestedByUser: true,
+      target,
+    });
     return;
   }
   if (action === 'gather_near_mailbox') {
@@ -1866,6 +1907,25 @@ function applyMoveAction(moveTo) {
     } else {
       character.lookAwayFrom(world.camera.position.x, world.camera.position.z);
     }
+  } else if (moveTo === 'ball') {
+    const chosenBall = resolveBallTarget(world.getBalls(), null, character.getPosition());
+    if (chosenBall) {
+      walkToProp(chosenBall.propEntry, false, () => {
+        character.lookAt(chosenBall.x, chosenBall.z);
+        character.curiousNod();
+      });
+    }
+  } else if (moveTo === 'edge') {
+    const pos = character.getPosition();
+    const edgeAngle = Math.atan2(pos.z, pos.x);
+    const edgeR = world.platformRadius - 1.4;
+    character.setSpeedMultiplier(0.9);
+    character.walkTo(Math.cos(edgeAngle) * edgeR, Math.sin(edgeAngle) * edgeR, () => {
+      character.setSpeedMultiplier(1.0);
+      character.lookAt(Math.cos(edgeAngle) * (edgeR + 3), Math.sin(edgeAngle) * (edgeR + 3));
+      character.setPeekingDown(true);
+      scheduleSeq(() => character.setPeekingDown(false), 2400);
+    });
   } else if (moveTo === 'blocks') {
     const freeBlocks = world.getBlocks().filter((b) => !b.held);
     if (freeBlocks.length > 0) {
@@ -2004,7 +2064,7 @@ async function triggerAutonomousThoughtPulse(trigger, seq, options = {}) {
     !heldBlockId &&
     !grabbedBlockId
   ) {
-    setTimeout(() => {
+    scheduleSeq(() => {
       if (seq !== activeSequenceId || isBusyTalking || isDeliveringLetter || character.isMoving()) return;
       if (!isGoalValidForWorld(outcome.goal, getSceneContext())) return;
       runMindProject(outcome.goal, seq);
@@ -2037,7 +2097,9 @@ function countWordPt(n) {
  * or changes the count mid-project!
  */
 function runCountThingsProject(seq, options = {}) {
-  const { requestedByUser = false } = options;
+  const { requestedByUser = false, target = 'all' } = options;
+  const countTarget = ['blocks', 'rocks', 'balls', 'all'].includes(target) ? target : 'all';
+  const isScoped = countTarget !== 'all';
   mind.currentProject = 'count_things';
   setLivingMood('curious', 0.85, false);
 
@@ -2050,40 +2112,69 @@ function runCountThingsProject(seq, options = {}) {
   }
   const stops = [];
 
-  const blockClusters = buildBlockCountingClusters(world.getBlocks(), character.getPosition(), 1.15);
-  for (const cluster of blockClusters) {
-    stops.push({
-      kind: 'block_cluster',
-      blockIds: cluster.blocks.map((b) => b.id),
+  if (countTarget === 'all' || countTarget === 'blocks') {
+    const blockClusters = buildBlockCountingClusters(world.getBlocks(), character.getPosition(), 1.15);
+    for (const cluster of blockClusters) {
+      stops.push({
+        kind: 'block_cluster',
+        blockIds: cluster.blocks.map((b) => b.id),
+      });
+    }
+  }
+
+  if (countTarget === 'rocks') {
+    const rocks = world.props.filter((p) => p.isRock);
+    rocks.forEach((rock, idx) => {
+      stops.push({
+        kind: 'prop',
+        prop: rock,
+        suffix: idx === 0 ? 'uma pedra.' : 'outra pedra.',
+      });
     });
   }
 
-  const orb = world.props.find((p) => p.id === 'orb');
-  if (orb) stops.push({ kind: 'prop', prop: orb, suffix: 'a esfera.' });
+  if (countTarget === 'all') {
+    const orb = world.props.find((p) => p.id === 'orb');
+    if (orb) stops.push({ kind: 'prop', prop: orb, suffix: 'a esfera.' });
 
-  const mailbox = world.props.find((p) => p.id === 'mailbox');
-  if (mailbox) stops.push({ kind: 'prop', prop: mailbox, suffix: 'a caixa.' });
+    const mailbox = world.props.find((p) => p.id === 'mailbox');
+    if (mailbox) stops.push({ kind: 'prop', prop: mailbox, suffix: 'a caixa de correio.' });
 
-  const benchProp = world.props.find((p) => p.id === 'bench');
-  if (benchProp) stops.push({ kind: 'prop', prop: benchProp, suffix: 'o banco.' });
+    const benchProp = world.props.find((p) => p.id === 'bench');
+    if (benchProp) stops.push({ kind: 'prop', prop: benchProp, suffix: 'o banco.' });
 
-  const musicBoxProp = world.props.find((p) => p.id === 'music_box');
-  if (musicBoxProp) stops.push({ kind: 'prop', prop: musicBoxProp, suffix: 'a caixinha.' });
+    const musicBoxProp = world.props.find((p) => p.id === 'music_box');
+    if (musicBoxProp) stops.push({ kind: 'prop', prop: musicBoxProp, suffix: 'a caixinha.' });
 
-  const easelProp = world.props.find((p) => p.id === 'easel');
-  if (easelProp) stops.push({ kind: 'prop', prop: easelProp, suffix: 'o cavalete.' });
+    const easelProp = world.props.find((p) => p.id === 'easel');
+    if (easelProp) stops.push({ kind: 'prop', prop: easelProp, suffix: 'o cavalete.' });
+  }
 
-  const freeBalls = world.getBalls().filter((b) => !b.held);
-  freeBalls.forEach((ball, idx) => {
-    stops.push({
-      kind: 'ball',
-      ballId: ball.id,
-      suffix: idx === 0 ? 'a bola.' : 'outra bola.',
+  if (countTarget === 'all' || countTarget === 'balls') {
+    const freeBalls = world.getBalls().filter((b) => !b.held);
+    freeBalls.forEach((ball, idx) => {
+      stops.push({
+        kind: 'ball',
+        ballId: ball.id,
+        suffix: idx === 0 ? 'a bola.' : 'outra bola.',
+      });
     });
-  });
+  }
 
   if (stops.length === 0) {
+    mind.recordActionOutcome('count_things', 'failed', 'não havia objetos para contar', { target: countTarget });
     mind.completeProject('count_things');
+    if (requestedByUser) {
+      const emptyMsg =
+        countTarget === 'balls'
+          ? 'não tem nenhuma bola aqui.'
+          : countTarget === 'blocks'
+            ? 'não tem nenhuma caixa aqui.'
+            : countTarget === 'rocks'
+              ? 'não tem nenhuma pedra aqui.'
+              : 'não tem nada aqui pra contar.';
+      say(emptyMsg, { mood: 'confused', duration: 3.4 });
+    }
     return;
   }
 
@@ -2142,6 +2233,7 @@ function runCountThingsProject(seq, options = {}) {
     const disruptSeq = activeSequenceId;
 
     mind.observeEvent('counting_disrupted', disruption.reason);
+    mind.recordActionOutcome('count_things', 'interrupted', disruption.reason, { target: countTarget });
     mind.completeProject('count_things');
     setLivingMood('confused', 0.85, false);
     character.showComicMarker('!?', 2.0);
@@ -2152,7 +2244,7 @@ function runCountThingsProject(seq, options = {}) {
       watchClearTimer = 0;
       character.lookAt(disruption.focusPos.x, disruption.focusPos.z);
       character.setWatchTarget(disruption.focusPos);
-      setTimeout(() => {
+      scheduleSeq(() => {
         if (
           disruptSeq !== activeSequenceId ||
           isBusyTalking ||
@@ -2174,17 +2266,23 @@ function runCountThingsProject(seq, options = {}) {
       character.lookAt(world.camera.position.x, world.camera.position.z);
     }
 
-    triggerAutonomousThoughtPulse(
-      { type: 'counting_disrupted', summary: disruption.reason },
-      disruptSeq,
-      { highSignal: true, allowLocalFallback: true, localChance: 1.0 }
-    );
+    if (performance.now() - lastCountDisruptedAt > 25000 && runningCount >= 1) {
+      scheduleSeq(() => {
+        if (disruptSeq !== activeSequenceId || isBusyTalking || isDeliveringLetter) return;
+        triggerAutonomousThoughtPulse(
+          { type: 'counting_disrupted', summary: disruption.reason },
+          disruptSeq,
+          { highSignal: true, allowLocalFallback: true, localChance: 0.45 }
+        );
+      }, 480);
+    }
   };
 
-  // Allows immediate mid-walk interruption when the player grabs a block or ball during counting
+  // Allows mid-walk interruption ONLY after she has actually started counting (>= 1 item)
   activeCountDisruptionHandler = (focusPos, reason) => {
     if (
       countEnded ||
+      runningCount < 1 ||
       seq !== activeSequenceId ||
       isBusyTalking ||
       isDeliveringLetter ||
@@ -2210,14 +2308,35 @@ function runCountThingsProject(seq, options = {}) {
       activeCountDisruptionHandler = null;
       const snap = getSceneContext();
       const prevCount = mind.lastKnownCount;
-      const total = snap.totalNotableThings;
-      const changed = prevCount !== null && prevCount !== total;
-      const evSummary = changed
-        ? `ela contou ${total} coisas na plataforma (antes eram ${prevCount})`
-        : `ela contou ${total} coisas na plataforma`;
+      const total = isScoped ? runningCount : snap.totalNotableThings;
+      const changed = !isScoped && prevCount !== null && prevCount !== total;
+      const unitLabel =
+        countTarget === 'blocks'
+          ? total === 1
+            ? 'caixa'
+            : 'caixas'
+          : countTarget === 'rocks'
+            ? total === 1
+              ? 'pedra'
+              : 'pedras'
+            : countTarget === 'balls'
+              ? total === 1
+                ? 'bola'
+                : 'bolas'
+              : total === 1
+                ? 'coisa'
+                : 'coisas';
+      const evSummary = isScoped
+        ? `ela contou ${total} ${unitLabel} na plataforma`
+        : changed
+          ? `ela contou ${total} coisas na plataforma (antes eram ${prevCount})`
+          : `ela contou ${total} coisas na plataforma`;
       mind.observeEvent('she_finished_counting', evSummary, { count: total, prevCount });
-      brain.memory.lastKnownCount = total;
-      brain.saveMemory();
+      mind.recordActionOutcome('count_things', 'succeeded', evSummary, { target: countTarget });
+      if (!isScoped) {
+        brain.memory.lastKnownCount = total;
+        brain.saveMemory();
+      }
       mind.completeProject('count_things');
       autonomyCooldown = 6.5 + Math.random() * 3.5;
 
@@ -2226,7 +2345,12 @@ function runCountThingsProject(seq, options = {}) {
       character.setSpeedMultiplier(1.0);
       character.lookAt(world.camera.position.x, world.camera.position.z);
       if (requestedByUser && !isActivelyTypingSpeech()) {
-        say(changed ? `agora são ${total} coisas.` : `${total} coisas.`, {
+        const finalMsg = isScoped
+          ? `${total} ${unitLabel}.`
+          : changed
+            ? `agora são ${total} coisas.`
+            : `${total} coisas.`;
+        say(finalMsg, {
           mood: 'curious',
           duration: 4.0,
           recordInHistory: true,
@@ -2287,7 +2411,7 @@ function runCountThingsProject(seq, options = {}) {
 
           // Wait briefly if her opening spoken reply is still typing so "um..." is NEVER skipped!
           if (isActivelyTypingSpeech()) {
-            setTimeout(() => countBlockBeat(bIdx), 200);
+            scheduleSeq(() => countBlockBeat(bIdx), 200);
             return;
           }
 
@@ -2309,7 +2433,7 @@ function runCountThingsProject(seq, options = {}) {
           character.curiousNod(runningCount % 2 === 1 ? 1 : -1);
           think(countWordPt(runningCount), { mood: 'curious', duration: 1.8, record: false });
 
-          setTimeout(() => {
+          scheduleSeq(() => {
             countBlockBeat(bIdx + 1);
           }, 920);
         };
@@ -2341,7 +2465,7 @@ function runCountThingsProject(seq, options = {}) {
           return;
         }
         if (isActivelyTypingSpeech()) {
-          setTimeout(performPropCountBeat, 200);
+          scheduleSeq(performPropCountBeat, 200);
           return;
         }
 
@@ -2357,7 +2481,7 @@ function runCountThingsProject(seq, options = {}) {
           record: false,
         });
 
-        setTimeout(() => {
+        scheduleSeq(() => {
           if (countEnded || seq !== activeSequenceId) return;
           character.setHandsTucked(false);
           character.setWatchTarget(null);
@@ -2396,14 +2520,14 @@ function runBuildTowerProject(seq, options = {}) {
       const showAlreadyStackedReply = () => {
         if (seq !== activeSequenceId || isBusyTalking || isDeliveringLetter) return;
         if (isActivelyTypingSpeech()) {
-          setTimeout(showAlreadyStackedReply, 250);
+          scheduleSeq(showAlreadyStackedReply, 250);
           return;
         }
         if (speechTimer <= 0) {
           say('os três já tão empilhados.', { mood: 'happy', duration: 3.4, recordInHistory: true });
         }
       };
-      setTimeout(showAlreadyStackedReply, 900);
+      scheduleSeq(showAlreadyStackedReply, 900);
     }
     autonomyCooldown = 6.5 + Math.random() * 3.5;
     return;
@@ -2454,7 +2578,7 @@ function runBuildTowerProject(seq, options = {}) {
             record: false,
           });
         }
-        setTimeout(() => {
+        scheduleSeq(() => {
           if (seq !== activeSequenceId || isBusyTalking || isDeliveringLetter || brain.memory.grudge >= 3) return;
           runBuildTowerProject(seq, { chainDepth: chainDepth + 1, requestedByUser });
         }, 780);
@@ -2472,7 +2596,7 @@ function runBuildTowerProject(seq, options = {}) {
         setLivingMood('curious', 0.86, false);
       }
       autonomyCooldown = 6.5 + Math.random() * 3.5;
-      setTimeout(() => {
+      scheduleSeq(() => {
         if (seq !== activeSequenceId || isBusyTalking || isDeliveringLetter || brain.memory.grudge >= 3) return;
         triggerAutonomousThoughtPulse(
           {
@@ -2593,7 +2717,7 @@ function performThrowBlockAtCamera(seq) {
     character.lookAt(liveBlk.x, liveBlk.z);
     character.reachOut({ height: liveBlk.y > 0.45 ? 'mid' : 'low', hands: 'both', duration: 0.52 });
 
-    setTimeout(() => {
+    scheduleSeq(() => {
       if (seq !== activeSequenceId || isDeliveringLetter) return;
       const pickBlk = world.getBlockState(chosen.id);
       if (!pickBlk || pickBlk.held) return;
@@ -2608,10 +2732,10 @@ function performThrowBlockAtCamera(seq) {
       character.lookAt(world.camera.position.x, world.camera.position.z);
       character.glanceAt(0, 0);
 
-      setTimeout(() => {
+      scheduleSeq(() => {
         if (seq !== activeSequenceId || heldBlockId !== pickBlk.id) return;
         character.reachOut({ height: 'high', hands: 'both', duration: 0.48 });
-        setTimeout(() => {
+        scheduleSeq(() => {
           if (seq !== activeSequenceId || heldBlockId !== pickBlk.id) return;
           heldBlockId = null;
           character.setHoldingItem(null);
@@ -2716,7 +2840,7 @@ function startMusicBoxExperience(triggeredByPlayer = false) {
       character.setWatchTarget({ x: musicBoxProp.x, y: 0.55, z: musicBoxProp.z });
     }
     if (!character.isSitting()) {
-      setTimeout(() => {
+      scheduleSeq(() => {
         if (seq !== activeSequenceId || isBusyTalking || isDeliveringLetter || ttt.active) return;
         runSitOnBenchProject(seq);
       }, 950);
@@ -2742,13 +2866,13 @@ function runWindMusicBoxSequence(seq, options = {}) {
     character.setWatchTarget({ x: mb.x, y: 0.45, z: mb.z });
     character.reachOut({ height: 'low', targetY: 0.42, hands: 'right', duration: 0.72 });
 
-    setTimeout(() => {
+    scheduleSeq(() => {
       if (seq !== activeSequenceId || isBusyTalking || isDeliveringLetter || !world.hasProp('music_box')) return;
       startMusicBoxExperience(false);
       mind.completeProject('listen_music_box');
 
       if (sitAfter && brain.memory.grudge < 3 && world.hasProp('bench')) {
-        setTimeout(() => {
+        scheduleSeq(() => {
           if (seq !== activeSequenceId || isBusyTalking || isDeliveringLetter || ttt.active || !world.hasProp('bench')) return;
           runSitOnBenchProject(seq);
         }, 1450);
@@ -2828,298 +2952,37 @@ function runDrawOnEaselProject(seq, options = {}) {
 }
 
 // --- Floor Tic-Tac-Toe ("Jogo da Velha" — Ep 6 & My Little Music Machine) ---
-function startTicTacToeGame(options = {}) {
-  const { announcedAlready = false } = options;
-  cancelLivingSequence(true, true);
-  const seq = activeSequenceId;
-  tttMoveInFlight = false;
-  ttt.start();
-  world.setTicTacToeVisible(true);
-  world.renderTicTacToeBoard(ttt.board, null, false);
-  voice.playChime('chalk');
-  mind.observeEvent('tictactoe_started', 'começaram uma partida de jogo da velha no chão');
-  autonomyCooldown = 18;
-  renderSceneModal();
-
-  // Walk neatly behind the floor grid and look down at the board ready for your move!
-  character.setSpeedMultiplier(0.95);
-  character.walkTo(0.25, 0.08, () => {
-    if (seq !== activeSequenceId || !ttt.active) return;
-    character.setSpeedMultiplier(1.0);
-    character.lookAt(0.25, 1.55);
-    character.setPeekingDown(true);
-    if (!announcedAlready && !isBusyTalking) {
-      const firstTime =
-        (brain.memory.gameStats?.playerWins || 0) +
-          (brain.memory.gameStats?.aiWins || 0) +
-          (brain.memory.gameStats?.draws || 0) ===
-        0;
-      setLivingMood('curious', 0.85, false);
-      say(firstTime ? 'o que eu ganho? clica num quadrado aí.' : 'tá. você começa no x.', {
-        mood: 'curious',
-        duration: 4.8,
-        recordInHistory: true,
-      });
-    }
-  });
-}
-
-function stopTicTacToeGame() {
-  tttMoveInFlight = false;
-  tttRecoveryTimer = 0;
-  ttt.stop();
-  world.clearTicTacToe();
-  character.setPeekingDown(false);
-  character.setWatchTarget(null);
-  renderSceneModal();
-}
-
-function scheduleAITicTacToeTurn(focusCellPos = null, preMoveSituation = null) {
-  if (!ttt.active || ttt.status !== 'playing' || ttt.turn !== 'ai' || tttMoveInFlight) return;
-  tttMoveInFlight = true;
-  const seq = activeSequenceId;
-  if (focusCellPos) {
-    character.lookAt(focusCellPos.x, focusCellPos.z);
-    character.setWatchTarget(focusCellPos);
-  }
-
-  // Real-time board anticipation BEFORE her move!
-  const situation = preMoveSituation || evaluateBoardSituation(ttt.board, 'ai');
-  if (situation.state === 'ai_doomed') {
-    // Player created an unblockable fork (2+ winning lines) -> worried/frustrated BEFORE the match even ends!
-    const doomedMood = Math.random() < 0.52 ? 'worried' : 'grudge';
-    setLivingMood(doomedMood, 0.94, true);
-    if (!isBusyTalking && !isActivelyTypingSpeech()) {
-      const lines =
-        doomedMood === 'grudge'
-          ? ['ei... dois lugares? você armou isso.', 'isso não é justo. não dá pra fechar os dois.']
-          : ['espera... dois lugares? eu vou perder...', 'ah não... não tem como defender os dois.'];
-      say(lines[Math.floor(Math.random() * lines.length)], {
-        mood: doomedMood,
-        duration: 3.8,
-        recordInHistory: true,
-      });
-    }
-  } else if (situation.state === 'player_threat') {
-    // Player lined up 2 in a row -> tense worried/focused anticipation while rushing to block!
-    setLivingMood('worried', 0.88, false);
-    if (!isBusyTalking && speechTimer <= 0 && Math.random() < 0.72) {
-      const warnLines = ['ei... quase.', 'vi essa. calma.', 'nem pensa.'];
-      say(warnLines[Math.floor(Math.random() * warnLines.length)], { mood: 'worried', duration: 2.6 });
-    }
-  } else if (situation.state === 'ai_immediate_win') {
-    // She spotted a winning move! Confident focused excitement right before drawing O!
-    setLivingMood('focused', 0.90, false);
-    if (!isBusyTalking && speechTimer <= 0 && Math.random() < 0.65) {
-      say('achei.', { mood: 'happy', duration: 2.2 });
-    }
-  } else {
-    setLivingMood('focused', 0.80, false);
-  }
-
-  const thinkDelayMs = situation.state === 'player_threat' ? 460 : situation.state === 'ai_doomed' ? 760 : 560;
-
-  setTimeout(() => {
-    if (seq !== activeSequenceId || !ttt.active || ttt.status !== 'playing') {
-      tttMoveInFlight = false;
-      return;
-    }
-    const aiIdx = ttt.pickNextAIMove();
-    if (aiIdx < 0) {
-      tttMoveInFlight = false;
-      return;
-    }
-
-    const aiCellPos = world.getTicTacToeCellWorldPos(aiIdx);
-    const standSpot =
-      typeof world.getTicTacToeStandSpot === 'function'
-        ? world.getTicTacToeStandSpot(aiIdx)
-        : { x: aiCellPos.x, z: aiCellPos.z - 0.65 };
-
-    character.setSpeedMultiplier(situation.state === 'player_threat' ? 1.12 : 1.0);
-    character.walkTo(standSpot.x, standSpot.z, () => {
-      if (seq !== activeSequenceId || !ttt.active || ttt.status !== 'playing') {
-        tttMoveInFlight = false;
-        return;
-      }
-      character.setSpeedMultiplier(1.0);
-      character.lookAt(aiCellPos.x, aiCellPos.z);
-      character.setPeekingDown(true);
-      character.reachOut({ height: 'low', hands: 'right', duration: 0.62 });
-
-      setTimeout(() => {
-        if (seq !== activeSequenceId || !ttt.active || ttt.status !== 'playing') {
-          tttMoveInFlight = false;
-          return;
-        }
-        ttt.commitAIMove(aiIdx);
-        world.renderTicTacToeBoard(ttt.board, ttt.winningLine, false);
-        world.showGroundRipple(aiCellPos.x, aiCellPos.z);
-        voice.playChime('chalk');
-        tttMoveInFlight = false;
-        tttRecoveryTimer = 0;
-        autonomyCooldown = 18;
-        renderSceneModal();
-
-        character.setPeekingDown(false);
-        character.setWatchTarget(null);
-        character.lookAt(world.camera.position.x, world.camera.position.z);
-
-        if (ttt.status === 'ai_won') {
-          brain.recordGameResult('ai_won');
-          mind.observeEvent('tictactoe_finished', 'ela venceu no jogo da velha');
-          voice.playChime('win');
-          setLivingMood('happy', 0.96, true);
-          const winLines = ['ganhei. fácil.', 'ganhei. o que eu ganho agora?', 'três seguidos. ganhei.'];
-          say(winLines[Math.floor(Math.random() * winLines.length)], {
-            mood: 'happy',
-            duration: 4.5,
-            recordInHistory: true,
-          });
-        } else if (ttt.status === 'draw') {
-          brain.recordGameResult('draw');
-          mind.observeEvent('tictactoe_finished', 'empataram no jogo da velha');
-          setLivingMood('bored', 0.78, false);
-          say('empate. ninguém ganhou. de novo?', { mood: 'bored', duration: 4.0, recordInHistory: true });
-        } else {
-          // Real-time anticipation AFTER her move (looking ahead at what the player can do next!)
-          const postSituation = evaluateBoardSituation(ttt.board, 'player');
-          if (postSituation.state === 'ai_doomed') {
-            // She sees she left a winning move open or couldn't block a fork -> sad/worried BEFORE you click!
-            const dreadMood = situation.state === 'ai_doomed' ? 'sad' : 'worried';
-            setLivingMood(dreadMood, 0.92, dreadMood === 'worried');
-            if (!isBusyTalking && !isActivelyTypingSpeech()) {
-              const dreadLines =
-                dreadMood === 'sad'
-                  ? ['ah... já era pra mim.', 'não clica aí...']
-                  : ['espera... deixei aberto.', 'hm. fiz errado.'];
-              say(dreadLines[Math.floor(Math.random() * dreadLines.length)], {
-                mood: dreadMood,
-                duration: 3.4,
-                recordInHistory: true,
-              });
-            }
-          } else if (postSituation.state === 'ai_advantage') {
-            // She set up a winning threat or fork -> confident happy/curious smirk!
-            setLivingMood('happy', 0.84, false);
-            if (speechTimer <= 0 && Math.random() < 0.65) {
-              const smugLines = ['agora quero ver.', 'tenta sair dessa.', 'sua vez. cuidado.'];
-              say(smugLines[Math.floor(Math.random() * smugLines.length)], { mood: 'happy', duration: 3.0 });
-            }
-          } else if (situation.state === 'player_threat') {
-            // She just successfully blocked your 2-in-a-row -> relieved focused!
-            setLivingMood('focused', 0.82, false);
-            if (speechTimer <= 0 && Math.random() < 0.65) {
-              const blockLines = ['bloqueei.', 'essa foi perto.', 'não foi dessa vez.'];
-              say(blockLines[Math.floor(Math.random() * blockLines.length)], { mood: 'focused', duration: 2.8 });
-            }
-          } else {
-            setLivingMood('curious', 0.72, false);
-            if (Math.random() < 0.35 && speechTimer <= 0) {
-              say('sua vez.', { mood: 'curious', duration: 2.8 });
-            }
-          }
-
-          // Step cleanly back behind the board so the entire 3x3 chalk grid stays unobstructed!
-          setTimeout(() => {
-            if (seq !== activeSequenceId || !ttt.active || ttt.status !== 'playing' || tttMoveInFlight) return;
-            character.setSpeedMultiplier(0.92);
-            character.walkTo(0.25, 0.08, () => {
-              if (seq !== activeSequenceId || !ttt.active) return;
-              character.setSpeedMultiplier(1.0);
-              character.lookAt(0.25, 1.55);
-              character.setPeekingDown(true);
-            });
-          }, 420);
-        }
-      }, 240);
-    });
-  }, thinkDelayMs);
-}
-
-function handlePlayerTicTacToeMove(cellIndex) {
-  if (!ttt.active || isDeliveringLetter || tttMoveInFlight) return;
-
-  // Clicking anywhere on a finished board cleanly starts a rematch!
-  if (ttt.status !== 'playing') {
-    startTicTacToeGame({ announcedAlready: true });
-    if (!isBusyTalking) {
-      say('de novo. você começa.', { mood: 'curious', duration: 3.4, recordInHistory: true });
-    }
-    return;
-  }
-
-  // Recovery: if an earlier chat/poke interrupted her walk on her turn, smoothly resume her move!
-  if (ttt.turn === 'ai') {
-    scheduleAITicTacToeTurn();
-    return;
-  }
-
-  const res = ttt.makePlayerMove(cellIndex);
-  if (!res.ok) {
-    if (res.reason === 'occupied' && !isBusyTalking) {
-      setLivingMood('grudge', 0.78, false);
-      character.lookAt(world.camera.position.x, world.camera.position.z);
-      say('aí já tem. não rouba.', { mood: 'grudge', duration: 3.0, recordInHistory: true });
-    }
-    return;
-  }
-
-  const cellPos = world.getTicTacToeCellWorldPos(cellIndex);
-  world.renderTicTacToeBoard(ttt.board, ttt.winningLine, false);
-  world.showGroundRipple(cellPos.x, cellPos.z);
-  voice.playChime('chalk');
-  autonomyCooldown = 18;
-  mind.markUserActivity();
-  renderSceneModal();
-
-  // Check if player immediately won or tied!
-  if (ttt.status === 'player_won') {
-    brain.recordGameResult('player_won');
-    mind.observeEvent('tictactoe_finished', 'você venceu ela no jogo da velha');
-    voice.playChime('lose');
-
-    // Classic Moopy Ep 6 cheeky sore-loser reaction (~35% draws a tiny protest O outside the grid!)
-    const cheekyProtest = Math.random() < 0.35;
-    if (cheekyProtest) {
-      ttt.extraScribble = true;
-      world.renderTicTacToeBoard(ttt.board, ttt.winningLine, true);
-    }
-    const loseMood = cheekyProtest || Math.random() < 0.65 ? 'grudge' : 'sad';
-    setLivingMood(loseMood, 0.92, loseMood === 'grudge');
-    character.setPeekingDown(false);
-    character.lookAt(world.camera.position.x, world.camera.position.z);
-    const loseLines = cheekyProtest
-      ? ['espera... isso não valeu. eu coloquei outro ali fora.', 'não conta. clica de novo.']
-      : loseMood === 'sad'
-        ? ['perdi... droga.', 'eu achei que dava.']
-        : ['...foi sorte.', 'eu ainda tava aquecendo. de novo.', 'hm. não faz essa cara.'];
-    say(loseLines[Math.floor(Math.random() * loseLines.length)], {
-      mood: loseMood,
-      duration: 4.5,
-      recordInHistory: true,
-    });
-    return;
-  }
-
-  if (ttt.status === 'draw') {
-    brain.recordGameResult('draw');
-    mind.observeEvent('tictactoe_finished', 'empataram no jogo da velha');
-    setLivingMood('bored', 0.8, false);
-    character.setPeekingDown(false);
-    character.lookAt(world.camera.position.x, world.camera.position.z);
-    say('empate. ninguém ganhou. clica aí pra ir de novo.', {
-      mood: 'bored',
-      duration: 4.2,
-      recordInHistory: true,
-    });
-    return;
-  }
-
-  // Evaluate anticipation right now and start her turn!
-  const situation = evaluateBoardSituation(ttt.board, 'ai');
-  scheduleAITicTacToeTurn(cellPos, situation);
-}
+const {
+  startTicTacToeGame,
+  stopTicTacToeGame,
+  scheduleAITicTacToeTurn,
+  handlePlayerTicTacToeMove,
+} = createTicTacToeController({
+  ttt,
+  world,
+  character,
+  brain,
+  mind,
+  voice,
+  scheduleSeq,
+  cancelLivingSequence,
+  setLivingMood,
+  say,
+  renderSceneModal,
+  isActivelyTypingSpeech,
+  getState: () => ({
+    activeSequenceId,
+    isBusyTalking,
+    isDeliveringLetter,
+    tttMoveInFlight,
+    speechTimer,
+  }),
+  setState: (patch) => {
+    if ('tttMoveInFlight' in patch) tttMoveInFlight = patch.tttMoveInFlight;
+    if ('tttRecoveryTimer' in patch) tttRecoveryTimer = patch.tttRecoveryTimer;
+    if ('autonomyCooldown' in patch) autonomyCooldown = patch.autonomyCooldown;
+  },
+});
 
 /**
  * Creative spontaneous rearrangement: moves a loose block onto the wooden bench seat
@@ -3147,7 +3010,7 @@ function runRearrangeObjectProject(seq) {
       }
       character.lookAt(liveBlk.x, liveBlk.z);
       character.reachOut({ targetY: liveBlk.y, hands: 'both', duration: 0.60 });
-      setTimeout(() => {
+      scheduleSeq(() => {
         if (seq !== activeSequenceId) return;
         const pickBlk = world.getBlockState(blk.id);
         if (!pickBlk || pickBlk.held) {
@@ -3183,7 +3046,7 @@ function runRearrangeObjectProject(seq) {
           const targetY = liveBench.topY + pickBlk.halfS;
           character.lookAt(px, pz);
           character.reachOut({ targetY, hands: 'both', duration: 0.64 });
-          setTimeout(() => {
+          scheduleSeq(() => {
             if (seq !== activeSequenceId || heldBlockId !== pickBlk.id) return;
             world.setBlockHeld(pickBlk.id, 'character', { x: px, y: targetY + 0.02, z: pz }, liveBench.rotY);
             heldBlockId = null;
@@ -3230,15 +3093,21 @@ function runRearrangeObjectProject(seq) {
 /**
  * Quiet spontaneous curiosity observation of interesting scene items (balanced balls, blocks, easel, rocks).
  */
-function runObserveSurroundingsProject(seq) {
+function runObserveSurroundingsProject(seq, options = {}) {
+  const { targetHint = null } = options;
   if (seq !== activeSequenceId || isBusyTalking || isDeliveringLetter || brain.memory.grudge >= 3) return;
+  const resolved = targetHint
+    ? resolveSceneTarget({ props: world.props, blocks: world.getBlocks(), balls: world.getBalls() }, targetHint, character.getPosition())
+    : null;
   const elevatedBall = world.getBalls().find((b) => !b.held && (b.restingOn || b.y > b.r + 0.14));
   const candidates = world.props.filter((p) => !p.isHeld);
-  if (candidates.length === 0) {
+  if (!resolved?.propEntry && candidates.length === 0) {
     mind.completeProject('observe_surroundings');
     return;
   }
-  const target = elevatedBall ? elevatedBall.propEntry : candidates[Math.floor(Math.random() * candidates.length)];
+  const target =
+    resolved?.propEntry ||
+    (elevatedBall ? elevatedBall.propEntry : candidates[Math.floor(Math.random() * candidates.length)]);
   mind.currentProject = 'observe_surroundings';
   setLivingMood('curious', 0.78, false);
   character.setSpeedMultiplier(0.84);
@@ -3255,7 +3124,7 @@ function runObserveSurroundingsProject(seq) {
     character.setHandsTucked(true);
     character.curiousNod();
 
-    setTimeout(() => {
+    scheduleSeq(() => {
       if (seq !== activeSequenceId) return;
       character.setHandsTucked(false);
       character.setWatchTarget(null);
@@ -3266,6 +3135,160 @@ function runObserveSurroundingsProject(seq) {
   });
 }
 
+function runAdmireObjectProject(seq, options = {}) {
+  const { requestedByUser = false, targetHint = null } = options;
+  mind.currentProject = 'admire_object';
+
+  const charPos = character.getPosition();
+  const explicitTarget = targetHint
+    ? resolveSceneTarget({ props: world.props, blocks: world.getBlocks(), balls: world.getBalls() }, targetHint, charPos)
+    : null;
+
+  const freeBlocks = world.getBlocks().filter((b) => !b.held);
+  const tallTowerBlock = [...freeBlocks].sort((a, b) => b.y - a.y)[0] || null;
+  const elevatedBall = world.getBalls().find((b) => !b.held && b.restingOn) || null;
+  const candidates = [];
+  if (tallTowerBlock && tallTowerBlock.y > (tallTowerBlock.halfS || 0.12) + 0.14) {
+    candidates.push({ id: tallTowerBlock.id, x: tallTowerBlock.x, y: tallTowerBlock.y, z: tallTowerBlock.z, r: 0.95, low: false, label: 'a torre' });
+  }
+  if (elevatedBall) {
+    candidates.push({ id: elevatedBall.id, x: elevatedBall.x, y: elevatedBall.y, z: elevatedBall.z, r: 0.95, low: false, label: elevatedBall.label || 'a bola equilibrada' });
+  }
+  for (const id of ['orb', 'easel', 'music_box', 'mailbox', 'bench']) {
+    const p = world.props.find((pr) => pr.id === id);
+    if (p) {
+      candidates.push({ id: p.id, x: p.x, y: p.touchHeight || 0.75, z: p.z, r: (p.radius || 0.5) + 0.68, low: false, label: p.label });
+    }
+  }
+  if (tallTowerBlock && candidates.length < 3) {
+    candidates.push({ id: tallTowerBlock.id, x: tallTowerBlock.x, y: tallTowerBlock.y, z: tallTowerBlock.z, r: 0.9, low: true, label: 'a caixa' });
+  }
+  if (!explicitTarget && candidates.length === 0) {
+    mind.recordActionOutcome('admire_object', 'failed', 'não havia nenhum objeto pra admirar');
+    mind.completeProject('admire_object');
+    autonomyCooldown = 3.5;
+    return;
+  }
+
+  const chosen = explicitTarget
+    ? {
+        id: explicitTarget.id,
+        x: explicitTarget.x,
+        y: explicitTarget.y,
+        z: explicitTarget.z,
+        r: explicitTarget.radius || 0.95,
+        low: Boolean(explicitTarget.low),
+        label: explicitTarget.label,
+      }
+    : candidates[Math.floor(Math.random() * candidates.length)];
+  const distToObj = Math.hypot(chosen.x - charPos.x, chosen.z - charPos.z);
+  const startAngle = Math.atan2(charPos.z - chosen.z, charPos.x - chosen.x);
+  const dir = Math.random() < 0.5 ? 1 : -1;
+  const stepAngles = [startAngle, startAngle + dir * 1.15, startAngle + dir * 2.25];
+  const maxR = world.platformRadius - 1.25;
+
+  const orbitPoint = (ang) => {
+    let tx = chosen.x + Math.cos(ang) * chosen.r;
+    let tz = chosen.z + Math.sin(ang) * chosen.r;
+    const d = Math.hypot(tx, tz);
+    if (d > maxR) {
+      tx = (tx / d) * maxR;
+      tz = (tz / d) * maxR;
+    }
+    return { x: tx, z: tz };
+  };
+
+  setLivingMood('curious', 0.86, false);
+  character.setWatchTarget({ x: chosen.x, y: chosen.y, z: chosen.z });
+  autonomyCooldown = 14;
+
+  const walkStep = (idx) => {
+    if (seq !== activeSequenceId || isBusyTalking || isDeliveringLetter || brain.memory.grudge >= 3) return;
+    if (idx >= stepAngles.length) {
+      character.setRunning(false);
+      character.setSpeedMultiplier(1.0);
+      character.lookAt(chosen.x, chosen.z);
+      character.curiousNod();
+      if (chosen.low) {
+        character.setCrouching(true, 1.15);
+      }
+      scheduleSeq(() => {
+        if (seq !== activeSequenceId) return;
+        character.setCrouching(false);
+        character.setWatchTarget(null);
+        mind.observeEvent('she_admired_object', `ela andou em volta admirando ${chosen.label}`);
+        mind.recordActionOutcome('admire_object', 'succeeded', `admirou ${chosen.label} de perto`, {
+          target: chosen.label,
+        });
+        mind.completeProject('admire_object');
+        autonomyCooldown = 3.8 + Math.random() * 2.4;
+        if (requestedByUser && speechTimer <= 0 && !isActivelyTypingSpeech()) {
+          say(`gostei de olhar ${chosen.label} de perto.`, { mood: 'curious', duration: 3.4 });
+        }
+      }, chosen.low ? 1250 : 650);
+      return;
+    }
+
+    const pt = orbitPoint(stepAngles[idx]);
+    if (idx === 0 && distToObj > 3.6) {
+      character.setRunning(true);
+    } else {
+      character.setRunning(false);
+      character.setSpeedMultiplier(0.76);
+    }
+    character.walkTo(pt.x, pt.z, () => {
+      if (seq !== activeSequenceId || isBusyTalking || isDeliveringLetter) return;
+      character.setRunning(false);
+      character.lookAt(chosen.x, chosen.z);
+      character.curiousNod();
+      scheduleSeq(() => walkStep(idx + 1), 620 + Math.random() * 380);
+    });
+  };
+
+  walkStep(0);
+}
+
+function runPlayfulJogProject(seq, options = {}) {
+  const { requestedByUser = false } = options;
+  mind.currentProject = 'run_around';
+  setLivingMood('happy', 0.84, false);
+  autonomyCooldown = 12;
+
+  const maxR = world.platformRadius - 2.1;
+  const baseAng = Math.random() * Math.PI * 2;
+  const waypoints = [0, 1, 2].map((i) => {
+    const ang = baseAng + i * (1.35 + Math.random() * 0.45);
+    const rad = 2.0 + Math.random() * Math.max(1.2, maxR - 2.0);
+    return { x: Math.cos(ang) * rad, z: Math.sin(ang) * rad };
+  });
+
+  const runLeg = (idx) => {
+    if (seq !== activeSequenceId || isBusyTalking || isDeliveringLetter || brain.memory.grudge >= 3) return;
+    if (idx >= waypoints.length) {
+      character.setRunning(false);
+      character.setSpeedMultiplier(1.0);
+      character.lookAt(world.camera.position.x, world.camera.position.z);
+      character.hop();
+      voice.playChime('pop');
+      mind.observeEvent('she_jogged', 'ela deu uma corridinha animada pela plataforma');
+      mind.recordActionOutcome('run_around', 'succeeded', 'deu uma corridinha animada pela plataforma');
+      mind.completeProject('run_around');
+      autonomyCooldown = 3.6 + Math.random() * 2.4;
+      if (requestedByUser && speechTimer <= 0 && !isActivelyTypingSpeech()) {
+        say('pronto... cansei um pouco.', { mood: 'happy', duration: 3.2 });
+      }
+      return;
+    }
+    character.setRunning(true);
+    character.walkTo(waypoints[idx].x, waypoints[idx].z, () => {
+      if (seq !== activeSequenceId || isBusyTalking || isDeliveringLetter) return;
+      scheduleSeq(() => runLeg(idx + 1), 160);
+    });
+  };
+
+  runLeg(0);
+}
+
 /**
  * Executes a coherent self-directed curiosity project chosen by MindEngine or autonomous LLM.
  */
@@ -3273,7 +3296,12 @@ function runMindProject(projectId, seq, targetId = null) {
   if (seq !== activeSequenceId || isBusyTalking || isDeliveringLetter || ttt.active) return;
 
   if (projectId === 'place_ball_on_surface') {
-    runPlaceBallOnSurfaceProject(seq, { requestedByUser: false });
+    const [surfaceKind, ballColor] = String(targetId || '').split('|');
+    runPlaceBallOnSurfaceProject(seq, {
+      preferredKind: ['mailbox', 'bench', 'rock', 'block'].includes(surfaceKind) ? surfaceKind : null,
+      ballTargetHint: ballColor ? `ball:${ballColor}` : (targetId && !['mailbox', 'bench', 'rock', 'block'].includes(surfaceKind) ? targetId : null),
+      requestedByUser: false,
+    });
     return;
   }
 
@@ -3283,7 +3311,7 @@ function runMindProject(projectId, seq, targetId = null) {
   }
 
   if (projectId === 'observe_surroundings') {
-    runObserveSurroundingsProject(seq);
+    runObserveSurroundingsProject(seq, { targetHint: targetId || null });
     return;
   }
 
@@ -3325,6 +3353,16 @@ function runMindProject(projectId, seq, targetId = null) {
     return;
   }
 
+  if (projectId === 'admire_object') {
+    runAdmireObjectProject(seq, { targetHint: targetId || null });
+    return;
+  }
+
+  if (projectId === 'run_around') {
+    runPlayfulJogProject(seq);
+    return;
+  }
+
   if (projectId === 'count_things') {
     autonomyCooldown = 16;
     runCountThingsProject(seq);
@@ -3342,13 +3380,15 @@ function runMindProject(projectId, seq, targetId = null) {
   }
 
   if (projectId === 'play_with_ball') {
-    const freeBalls = world.getBalls().filter((b) => !b.held);
-    if (freeBalls.length > 0) {
-      const chosen = freeBalls.find((ball) => ball.id === targetId) || freeBalls[Math.floor(Math.random() * freeBalls.length)];
+    const chosen = resolveBallTarget(world.getBalls(), targetId || null, character.getPosition());
+    if (chosen) {
       setLivingMood('curious', 0.78, false);
       character.setSpeedMultiplier(0.96);
       autonomyCooldown = 12;
       walkToProp(chosen.propEntry, true, null, { allowSpeech: true });
+      mind.recordActionOutcome('play_with_ball', 'succeeded', `foi brincar com ${chosen.label || 'a bola'}`, {
+        target: chosen.label || chosen.id,
+      });
       mind.completeProject('play_with_ball');
       return;
     }
@@ -3363,7 +3403,7 @@ function runMindProject(projectId, seq, targetId = null) {
       walkToProp(orb, false, () => {
         if (seq !== activeSequenceId) return;
         performPropInteraction(orb, seq, { allowSpeech: false });
-        setTimeout(() => {
+        scheduleSeq(() => {
           if (seq !== activeSequenceId) return;
           character.curiousNod();
           mind.completeProject('investigate_orb');
@@ -3386,7 +3426,7 @@ function runMindProject(projectId, seq, targetId = null) {
       walkToProp(mb, false, () => {
         if (seq !== activeSequenceId) return;
         performPropInteraction(mb, seq, { allowSpeech: false });
-        setTimeout(() => {
+        scheduleSeq(() => {
           if (seq !== activeSequenceId) return;
           mind.observeEvent('she_checked_mailbox', 'ela abriu a caixa de correio mas estava vazia');
           mind.completeProject('check_mailbox');
@@ -3418,7 +3458,7 @@ function runMindProject(projectId, seq, targetId = null) {
         seq,
         { allowLocalFallback: true, localChance: 0.52 }
       );
-      setTimeout(() => {
+      scheduleSeq(() => {
         if (seq !== activeSequenceId) return;
         character.setPeekingDown(false);
         character.setSpeedMultiplier(1.0);
@@ -3466,7 +3506,7 @@ function runMindProject(projectId, seq, targetId = null) {
     return;
   }
 
-  // Default: quiet, contemplative pause ("rest_quietly") — authentic unhurried Moopy pacing!
+  // Default: brief quiet pause before picking the next lively activity!
   mind.completeProject('rest_quietly');
   character.setWatchTarget(null);
   triggerAutonomousThoughtPulse(
@@ -3474,7 +3514,7 @@ function runMindProject(projectId, seq, targetId = null) {
     seq,
     { allowLocalFallback: true, localChance: 0.42, allowStartGoal: true }
   );
-  autonomyCooldown = 8.5 + Math.random() * 5.0;
+  autonomyCooldown = 3.5 + Math.random() * 2.5;
 }
 
 async function runAutonomyStep() {
@@ -3485,25 +3525,28 @@ async function runAutonomyStep() {
   const seq = activeSequenceId;
   const snapshot = getSceneContext();
 
-  // When Ollama is active, it is the one choosing what she wants to do next.
-  // MindEngine remains the safe local fallback and validates whether the goal
-  // still exists in the current world before anything is executed.
-  if (brain.settings.provider === 'ollama') {
+  // When Ollama is active, let it occasionally chime in or choose a goal,
+  // but NEVER let a null or repeated "rest_quietly" freeze her from exploring!
+  if (brain.settings.provider === 'ollama' && Math.random() < 0.45) {
     autonomyDecisionInFlight = true;
     try {
       const decision = await brain.thinkAutonomously(
-        'você está livre agora. decida se quer conversar em voz alta, observar algo ou iniciar uma atividade na plataforma.',
+        'você está livre agora. decida se quer falar algo curto ou iniciar uma atividade física (admirar algo, dar uma corridinha, empilhar blocos, desenhar, sentar no banco, ouvir música).',
         snapshot
       );
       if (seq !== activeSequenceId || isBusyTalking || character.isMoving()) return;
       if (decision?.speech && speechTimer <= 0) {
         lastSpontaneousSpeechAt = performance.now() / 1000;
         setLivingMood(decision.emotion || 'neutral', 0.78, decision.emotion === 'grudge');
-        if (decision.marker) character.showComicMarker(decision.marker, 2.4);
+        if (decision.marker && decision.marker !== 'cloud') character.showComicMarker(decision.marker, 2.4);
         say(decision.speech, { mood: decision.emotion || 'neutral', duration: 4.8, recordInHistory: true });
       }
       const ollamaGoal = decision?.goal;
-      if (ollamaGoal && isGoalValidForWorld(ollamaGoal, getSceneContext())) {
+      if (
+        ollamaGoal &&
+        ollamaGoal !== 'rest_quietly' &&
+        isGoalValidForWorld(ollamaGoal, getSceneContext())
+      ) {
         runMindProject(ollamaGoal, seq, decision?.target || null);
         return;
       }
@@ -3512,7 +3555,10 @@ async function runAutonomyStep() {
     }
   }
 
-  const nextProject = mind.pickNextProject(snapshot, brain.memory);
+  let nextProject = mind.pickNextProject(snapshot, brain.memory);
+  if (nextProject === 'rest_quietly' && Math.random() < 0.72) {
+    nextProject = mind.pickNextProject(snapshot, brain.memory);
+  }
   runMindProject(nextProject, seq);
 }
 
@@ -3557,10 +3603,11 @@ function startChasingBall(ballId) {
   autonomyCooldown = 10;
 
   // Give the thrown ball a short beat to fly/bounce while she tracks it, then trot over to play!
-  setTimeout(() => {
+  scheduleSeq(() => {
     if (seq !== activeSequenceId || isBusyTalking || isDeliveringLetter || heldBallId || heldBlockId) return;
     if (world.getBallState(ballId)) {
       chasingBallId = ballId;
+      character.setRunning(true);
       chaseStartedAt = performance.now() / 1000;
       chaseDistanceTravelled = 0;
       const initial = world.getBallState(ballId);
@@ -3618,6 +3665,13 @@ canvas.addEventListener('pointermove', (e) => {
         const below = world.findSupportSurfaceAt(tx, 3.0, tz, b.r, grabbedBallId, true);
         const liftY = below ? below.topY + b.r + 0.24 : b.r + 0.34;
         world.setBallHeld(grabbedBallId, { x: tx, y: liftY, z: tz }, 'player');
+        world.setPlacementGhost(true, tx, tz, {
+          y: below ? below.topY : 0,
+          radius: b.r * 1.15,
+          shape: 'circle',
+          elevated: Boolean(below),
+          objectY: liftY - b.r,
+        });
         if (!isBusyTalking && !isDeliveringLetter && brain.memory.grudge < 3) {
           character.setWatchTarget({ x: tx, y: liftY, z: tz });
           watchClearTimer = 2.2;
@@ -3661,6 +3715,16 @@ canvas.addEventListener('pointermove', (e) => {
           : 0;
       const liftY = topBelow > 0 ? topBelow + blk.halfS + 0.30 : blk.halfS + 0.48;
       world.setBlockHeld(grabbedBlockId, 'player', { x: tx, y: liftY, z: tz });
+      const previewX = belowBlock ? belowBlock.x : tx;
+      const previewZ = belowBlock ? belowBlock.z : tz;
+      world.setPlacementGhost(true, previewX, previewZ, {
+        y: topBelow,
+        radius: blk.halfS * 1.05,
+        shape: 'square',
+        elevated: topBelow > 0,
+        objectY: liftY - blk.halfS,
+        rotY: belowBlock ? (belowBlock.rotY || 0) : belowSurf ? (belowSurf.rotY || 0) : (blk.rotY || 0),
+      });
 
       // She follows the floating block with her head & green eyes as you move it!
       if (!isBusyTalking && !isDeliveringLetter && brain.memory.grudge < 3) {
@@ -3737,11 +3801,10 @@ canvas.addEventListener('pointerdown', (e) => {
           ballGrabOffsetX = 0;
           ballGrabOffsetZ = 0;
         }
-        if (activeCountDisruptionHandler) {
-          activeCountDisruptionHandler(
-            { x: b.x, y: b.y, z: b.z },
-            'você mexeu na bola bem no meio da contagem dela'
-          );
+        // Just watch the ball curiously when grabbed; don't instantaneously spam "espera... mudou?"
+        if (!isBusyTalking && !isDeliveringLetter && brain.memory.grudge < 3) {
+          character.setWatchTarget({ x: b.x, y: b.y, z: b.z });
+          watchClearTimer = 2.4;
         }
         return;
       }
@@ -3799,11 +3862,16 @@ canvas.addEventListener('pointerdown', (e) => {
         world.setBlockHeld(blockId, 'player', { x: blk.x, y: blk.y + 0.36, z: blk.z });
         voice.playChime('pop');
         canvas.style.cursor = 'grabbing';
+        // Watch the grabbed block naturally; only interrupt if she was actively mid-count
         if (activeCountDisruptionHandler) {
-          activeCountDisruptionHandler(
-            { x: blk.x, y: blk.y + 0.36, z: blk.z },
-            'você pegou um bloco bem no meio da contagem dela'
-          );
+          setTimeout(() => {
+            if (grabbedBlockId === blk.id && activeCountDisruptionHandler) {
+              activeCountDisruptionHandler(
+                { x: blk.x, y: blk.y + 0.36, z: blk.z },
+                'você pegou um bloco bem no meio da contagem dela'
+              );
+            }
+          }, 550);
         }
         if (!isBusyTalking && brain.memory.grudge < 3) {
           character.setWatchTarget({ x: blk.x, y: blk.y + 0.36, z: blk.z });
@@ -3815,6 +3883,7 @@ canvas.addEventListener('pointerdown', (e) => {
 });
 
 function releaseGrabbedObject(clientX, clientY, cancelled = false) {
+  world.setPlacementGhost(false);
   const moved = cancelled
     ? 12
     : Math.hypot(clientX - pointerDownPos.x, clientY - pointerDownPos.y);
@@ -4355,11 +4424,13 @@ function handleObjectsRemovedCleanup(removedList = [], options = {}) {
   if (grabbedBallId && removedIds.has(grabbedBallId)) {
     grabbedBallId = null;
     ballDragLifted = false;
+    world.setPlacementGhost(false);
     controls.enabled = true;
     canvas.style.cursor = '';
   }
   if (grabbedBlockId && removedIds.has(grabbedBlockId)) {
     grabbedBlockId = null;
+    world.setPlacementGhost(false);
     controls.enabled = true;
     canvas.style.cursor = '';
   }
@@ -4409,6 +4480,11 @@ function handleObjectsRemovedCleanup(removedList = [], options = {}) {
   }
 
   if (wasInterruptedMidAction) {
+    const interruptedProject = mind.currentProject || 'acao';
+    const removedLabel = removedList[0]?.label || 'o objeto';
+    mind.recordActionOutcome(interruptedProject, 'interrupted', `${removedLabel} foi removido no meio da ação`, {
+      target: removedLabel,
+    });
     // Safely abort active sequence without touching already-removed objects, keeping autonomy loop alive!
     cancelLivingSequence(false, false);
     mind.currentProject = null;
@@ -4432,23 +4508,52 @@ function handleObjectsRemovedCleanup(removedList = [], options = {}) {
   if (silent || isBusyTalking || isDeliveringLetter || brain.memory.grudge >= 3) return;
 
   character.lookAt(world.camera.position.x, world.camera.position.z);
+  const removedBall = removedList.some((r) => r.category === 'ball');
+  const removedFavorite = removedList.some((r) => ['music_box', 'easel', 'bench', 'mailbox'].includes(r.id));
   if (platformNowEmpty) {
-    setLivingMood('sad', 0.86, false);
-    say('tirou tudo... ficou só o branco agora.', { mood: 'sad', duration: 4.2, recordInHistory: true });
+    setLivingMood('sad', 0.96, false);
+    say('tirou tudo... ficou só o branco agora.', { mood: 'sad', duration: 4.4, recordInHistory: true });
   } else if (wasHoldingRemoved) {
     character.startleHop();
-    setLivingMood('surprised', 0.92, true);
-    say('ei... sumiu da minha mão!', { mood: 'surprised', duration: 3.8, recordInHistory: true });
+    setLivingMood('sad', 0.94, false);
+    say(removedBall ? 'ah... você tirou a bola bem da minha mão.' : 'ei... sumiu da minha mão.', {
+      mood: 'sad',
+      duration: 4.0,
+      recordInHistory: true,
+    });
+  } else if (removedBall) {
+    setLivingMood('sad', 0.92, false);
+    const ballSadLines = [
+      'ah... você tirou a bola mesmo.',
+      'ei... eu gostava da bola.',
+      'por que tirou ela?...',
+    ];
+    say(ballSadLines[Math.floor(Math.random() * ballSadLines.length)], {
+      mood: 'sad',
+      duration: 4.2,
+      recordInHistory: true,
+    });
+  } else if (removedFavorite) {
+    const itemLabel = removedList.find((r) => ['music_box', 'easel', 'bench', 'mailbox'].includes(r.id))?.label || 'aquilo';
+    setLivingMood('sad', 0.88, false);
+    say(`ah... você tirou ${itemLabel}. eu gostava.`, {
+      mood: 'sad',
+      duration: 4.0,
+      recordInHistory: true,
+    });
   } else if (wasInterruptedMidAction) {
     character.startleHop();
-    setLivingMood('confused', 0.88, false);
-    character.showComicMarker('!?', 2.0);
-    const lines = ['ei... cadê? eu tava usando.', 'sumiu bem na minha frente.', 'ué... tava ali agora.'];
-    say(lines[Math.floor(Math.random() * lines.length)], { mood: 'confused', duration: 3.8, recordInHistory: true });
+    setLivingMood('sad', 0.86, false);
+    const lines = ['ei... eu tava mexendo nisso.', 'ah... tirou bem na minha frente.', 'eu tava usando isso...'];
+    say(lines[Math.floor(Math.random() * lines.length)], { mood: 'sad', duration: 3.8, recordInHistory: true });
   } else {
-    setLivingMood('surprised', 0.78, false);
-    if (Math.random() < 0.7) {
-      say(removedList.length > 1 ? 'sumiram.' : 'sumiu.', { mood: 'surprised', duration: 3.2, recordInHistory: true });
+    setLivingMood('sad', 0.78, false);
+    if (Math.random() < 0.78) {
+      say(removedList.length > 1 ? 'você tirou elas...' : 'você tirou...', {
+        mood: 'sad',
+        duration: 3.4,
+        recordInHistory: true,
+      });
     }
   }
 }
@@ -4490,180 +4595,27 @@ function safeRestoreDefaultObjects({ silent = false } = {}) {
   return restored;
 }
 
-const CATEGORY_LABELS_PT = {
-  ball: 'Bola',
-  block: 'Bloco',
-  prop: 'Cenário',
-};
-
-function renderSceneModal(force = false) {
-  if (!sceneModal) return;
-  if (!force && sceneModal.classList.contains('hidden')) return;
-  const tttOpen = ttt.active || world.isTicTacToeVisible();
-  sceneTttStatus.textContent = ttt.active
-    ? ttt.status === 'playing'
-      ? `Partida ativa (${ttt.turn === 'player' ? 'sua vez' : 'vez dela'})`
-      : 'Partida encerrada (visível no chão)'
-    : world.isTicTacToeVisible()
-      ? 'Tabuleiro visível no chão'
-      : 'Nenhum tabuleiro no chão';
-  btnSceneClearTtt.disabled = !tttOpen;
-  btnSceneStartTtt.disabled = ttt.active && ttt.status === 'playing';
-
-  const objects = world.getRemovableObjects();
-  sceneObjCount.textContent = String(objects.length);
-  const ballCount = objects.filter((o) => o.category === 'ball').length;
-  btnSceneRemoveBalls.disabled = ballCount === 0;
-  btnSceneRemoveAll.disabled = objects.length === 0 && !tttOpen;
-  btnSceneAddBall.disabled = customObjects.length >= 5;
-  btnSceneRestoreDefaults.disabled = world.getRemovedDefaultsCount() === 0;
-
-  sceneObjectsList.innerHTML = '';
-  sceneEmptyHint.classList.toggle('hidden', objects.length > 0);
-
-  for (const obj of objects) {
-    const row = document.createElement('div');
-    row.className = 'scene-obj-item';
-
-    const meta = document.createElement('div');
-    meta.className = 'scene-obj-meta';
-
-    const badge = document.createElement('span');
-    badge.className = 'scene-obj-badge';
-    badge.textContent = CATEGORY_LABELS_PT[obj.category] || 'Item';
-    meta.appendChild(badge);
-
-    if (obj.color) {
-      const sw = document.createElement('span');
-      sw.className = 'scene-obj-swatch';
-      sw.style.background = obj.color;
-      meta.appendChild(sw);
-    }
-
-    const labelEl = document.createElement('span');
-    labelEl.className = 'scene-obj-label';
-    const suffix = obj.restingOn ? ' (em cima)' : '';
-    labelEl.textContent = `${obj.label}${suffix}`;
-    meta.appendChild(labelEl);
-
-    const rmBtn = document.createElement('button');
-    rmBtn.type = 'button';
-    rmBtn.className = 'remove-obj-btn';
-    rmBtn.textContent = 'Remover';
-    rmBtn.addEventListener('click', () => {
-      safeRemoveSceneObject(obj.id);
-    });
-
-    row.appendChild(meta);
-    row.appendChild(rmBtn);
-    sceneObjectsList.appendChild(row);
-  }
-}
-
 // --- Chat Slash Commands (/bola, /remover bola, /jogo, /remover jogo, /limpar cena, /restaurar, /musica, /desenho, /banco) ---
-function handleSlashCommand(rawText) {
-  const trimmed = rawText.trim();
-  if (!trimmed.startsWith('/')) return false;
-
-  const lower = trimmed.toLowerCase();
-
-  if (/^\/(remover|tirar|apagar|fechar)\s+(jogo|velha|tabuleiro)$/.test(lower)) {
-    if (!ttt.active && !world.isTicTacToeVisible()) {
-      say('não tem nenhum jogo aberto.', { mood: 'neutral', duration: 3.2 });
-      return true;
-    }
-    safeClearTicTacToe();
-    return true;
-  }
-
-  if (/^\/(limpar(\s+cena|\s+tudo)?|remover\s+tudo|apagar\s+tudo)$/.test(lower)) {
-    safeRemoveAllObjects('all', { includeTicTacToe: true });
-    return true;
-  }
-
-  if (/^\/(restaurar|resetar\s+cena)$/.test(lower)) {
-    const restored = safeRestoreDefaultObjects();
-    if (restored.length === 0) {
-      say('já tá tudo aqui.', { mood: 'neutral', duration: 3.0 });
-    }
-    return true;
-  }
-
-  if (/^\/(jogo|velha|jogodavelha)$/.test(lower)) {
-    if (brain.memory.grudge >= 3) {
-      setLivingMood('grudge', 1.0, true);
-      say('não quero jogar agora.', { mood: 'grudge', duration: 3.4 });
-      return true;
-    }
-    startTicTacToeGame();
-    return true;
-  }
-
-  if (/^\/(musica|m[uú]sica|carrossel|caixinha)$/.test(lower)) {
-    if (!world.hasProp('music_box')) {
-      say('a caixinha de música não tá aqui.', { mood: 'confused', duration: 3.4 });
-      return true;
-    }
-    cancelLivingSequence();
-    runWindMusicBoxSequence(activeSequenceId, { sitAfter: true });
-    return true;
-  }
-
-  if (/^\/(desenho|desenhar)(\s+.*)?$/.test(lower)) {
-    if (!world.hasProp('easel')) {
-      say('o cavalete sumiu daqui.', { mood: 'confused', duration: 3.4 });
-      return true;
-    }
-    if (brain.memory.grudge >= 3) {
-      setLivingMood('grudge', 1.0, true);
-      say('não tô com vontade.', { mood: 'grudge', duration: 3.4 });
-      return true;
-    }
-    const arg = lower.replace(/^\/(desenho|desenhar)\s*/, '').trim();
-    const subject = arg ? parseDrawingSubject(arg) : null;
-    cancelLivingSequence();
-    runDrawOnEaselProject(activeSequenceId, { subject, requestedByUser: true });
-    return true;
-  }
-
-  if (/^\/(banco|sentar)$/.test(lower)) {
-    if (!world.hasProp('bench')) {
-      say('o banco não tá mais aqui.', { mood: 'confused', duration: 3.4 });
-      return true;
-    }
-    cancelLivingSequence();
-    runSitOnBenchProject(activeSequenceId, { requestedByUser: true });
-    return true;
-  }
-
-  if (/^\/(remover|tirar|apagar|deletar)(\s+bolas?|\s+todas?)?$/.test(lower)) {
-    const removeAll = /bolas|todas/.test(lower);
-    if (customObjects.length === 0) {
-      say('não tem nenhuma.', { mood: 'neutral', duration: 3.5 });
-      return true;
-    }
-
-    if (removeAll) {
-      safeRemoveAllObjects('balls');
-    } else {
-      const last = customObjects[customObjects.length - 1];
-      if (last) safeRemoveSceneObject(last.id);
-    }
-    return true;
-  }
-
-  if (/^\/bola(\s+.*)?$/.test(lower)) {
-    const arg = lower.replace(/^\/bola\s*/, '').trim();
-    spawnBallQuick(arg, { announce: true });
-    return true;
-  }
-
-  say('comandos: /bola · /remover bola · /jogo · /remover jogo · /limpar cena · /restaurar · /musica · /desenho · /banco', {
-    mood: 'neutral',
-    duration: 5.0,
-  });
-  return true;
-}
+const handleSlashCommand = createSlashCommandHandler({
+  ttt,
+  world,
+  brain,
+  getCustomObjects: () => customObjects,
+  getActiveSequenceId: () => activeSequenceId,
+  parseDrawingSubject,
+  say,
+  setLivingMood,
+  cancelLivingSequence,
+  safeClearTicTacToe,
+  safeRemoveAllObjects,
+  safeRemoveSceneObject,
+  safeRestoreDefaultObjects,
+  startTicTacToeGame,
+  runWindMusicBoxSequence,
+  runDrawOnEaselProject,
+  runSitOnBenchProject,
+  spawnBallQuick,
+});
 
 // --- Chat Interaction ---
 chatForm.addEventListener('submit', async (e) => {
@@ -4703,16 +4655,61 @@ chatForm.addEventListener('submit', async (e) => {
     character.lookAt(world.camera.position.x, world.camera.position.z);
   }
   updateHUD();
+  let streamedVoiceChars = 0;
+  let lastStreamedPreview = '';
 
   if (brain.settings.provider === 'offline') {
     await new Promise((r) => setTimeout(r, 340));
+  } else {
+    if (brain.memory.grudge < 3) {
+      character.setMood('thinking', false);
+    }
+    speechBubble.classList.remove('hidden');
+    speechBubble.classList.add('thinking-state');
+    speechTextEl.textContent = '...';
+    speechTimer = 12;
   }
 
-  const res = await brain.respond(text, getSceneContext({ includeVision: true }));
-  isBusyTalking = false;
-  chatSend.disabled = false;
+  let res = null;
+  try {
+    res = await brain.respond(text, getSceneContext({
+      includeVision:
+        brain.settings.provider === 'ollama' &&
+        /gemma3|qwen3-vl|llava|moondream/i.test(brain.settings.ollamaModel || '') &&
+        shouldSendVision(text),
+      onStreamText: (partial) => {
+        const match = /"reply"\s*:\s*"((?:\\.|[^"\\])*)/.exec(partial);
+        if (!match) return;
+        try {
+          const preview = JSON.parse(`"${match[1]}"`).trim();
+          if (preview.length >= 3) {
+            speechBubble.classList.remove('thinking-state');
+            lastStreamedPreview = preview;
+            say(preview, { mood: character.getMood(), instant: true, duration: 8 });
+            for (let i = streamedVoiceChars; i < preview.length; i += 1) {
+              voice.playCharBlip(preview[i], character.getMood(), i / Math.max(1, preview.length), /[?؟]$/.test(preview));
+            }
+            streamedVoiceChars = preview.length;
+          }
+        } catch {
+          // Wait for the next complete JSON fragment.
+        }
+      },
+    }));
+  } finally {
+    speechBubble.classList.remove('thinking-state');
+    isBusyTalking = false;
+    chatSend.disabled = false;
+  }
 
   if (!res) return;
+
+  if (res.fallbackError) {
+    lastAiFallbackError = String(res.fallbackError).slice(0, 140);
+  } else if (brain.settings.provider !== 'offline') {
+    lastAiFallbackError = '';
+  }
+  updateHUD();
 
   character.showComicMarker(null);
   const safeMarker = res.marker && res.marker !== 'cloud' ? res.marker : null;
@@ -4726,10 +4723,20 @@ chatForm.addEventListener('submit', async (e) => {
   if (res.silent || !res.reply) {
     hideSpeech();
   } else {
-    say(res.reply, { mood: finalMood });
+    const finalNorm = res.reply.trim().toLowerCase();
+    const streamedNorm = lastStreamedPreview.trim().toLowerCase();
+    const alreadyStreamed =
+      streamedVoiceChars > 0 &&
+      streamedNorm.length > 0 &&
+      (finalNorm === streamedNorm ||
+        finalNorm.startsWith(streamedNorm) ||
+        streamedNorm.startsWith(finalNorm));
+    say(res.reply, { mood: finalMood, instant: alreadyStreamed });
   }
   if (finalMood === 'flustered' && !res.action && !character.isSitting() && Math.random() < 0.55) {
     character.lookAwayShyly(world.camera.position.x, world.camera.position.z);
+  } else if (Array.isArray(res.plan) && res.plan.length >= 2) {
+    actionQueue.enqueue(res.plan, activeSequenceId);
   } else {
     executeRequestedAction(res.action, res.moveTo, res.actionArg || null);
   }
@@ -4816,14 +4823,6 @@ letterForm.addEventListener('submit', async (e) => {
 });
 
 // --- Modals, Tabs, Camera Toggle & Settings UI ---
-function openModal(el) {
-  el.classList.remove('hidden');
-}
-
-function closeModal(el) {
-  el.classList.add('hidden');
-}
-
 btnCamera.addEventListener('click', toggleCameraMode);
 
 window.addEventListener('keydown', (e) => {
@@ -4903,8 +4902,20 @@ statusPill.addEventListener('click', () => {
 
 btnSettings.addEventListener('click', () => {
   syncSettingsForm();
+  if (graphicsModeSelect) {
+    graphicsModeSelect.value = lightModeEnabled ? 'light' : 'auto';
+  }
+  if (lastAiFallbackError && brain.settings.provider !== 'offline') {
+    settingsStatus.textContent = `Último erro (${PROVIDER_LABELS[brain.settings.provider] || brain.settings.provider}): ${lastAiFallbackError}`;
+  }
   openModal(settingsModal);
 });
+
+if (graphicsModeSelect) {
+  graphicsModeSelect.addEventListener('change', () => {
+    applyGraphicsMode(graphicsModeSelect.value === 'light');
+  });
+}
 
 document.querySelectorAll('.tab-btn').forEach((btn) => {
   btn.addEventListener('click', () => {
@@ -4952,139 +4963,13 @@ btnResetMemory.addEventListener('click', () => {
   closeModal(memoryModal);
 });
 
-async function detectAndRenderOllamaModels() {
-  if (!ollamaModelChips || !ollamaDetectHint) return;
-  ollamaDetectHint.textContent = 'Detectando modelos locais...';
-  ollamaModelChips.innerHTML = '';
-
-  const models = await brain.listOllamaModels(ollamaUrlInput.value.trim());
-  if (!models || models.length === 0) {
-    ollamaDetectHint.textContent = 'Nenhum modelo detectado (verifique se o Ollama está rodando).';
-    return;
-  }
-
-  ollamaDetectHint.textContent = `${models.length} modelo(s) encontrado(s) — ★ = rápido na GPU (~1s).`;
-  const current = ollamaModelInput.value.trim();
-
-  for (const m of models) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = `model-chip${m.recommended ? ' recommended' : ''}${m.name === current ? ' active' : ''}`;
-    const sizeLabel = m.sizeGB > 0 ? ` · ${m.sizeGB}GB` : '';
-    const star = m.recommended ? ' ★' : '';
-    btn.textContent = `${m.name}${sizeLabel}${star}`;
-    btn.title = m.recommended
-      ? 'Modelo leve e rápido para conversa em tempo real'
-      : m.isThinking
-        ? 'Modelo grande/thinking (mais lento; modo think desativado automaticamente)'
-        : 'Modelo local instalado no Ollama';
-    btn.addEventListener('click', () => {
-      ollamaModelInput.value = m.name;
-      ollamaModelChips.querySelectorAll('.model-chip').forEach((el) => el.classList.remove('active'));
-      btn.classList.add('active');
-    });
-    ollamaModelChips.appendChild(btn);
-  }
-}
-
 if (btnDetectOllama) {
   btnDetectOllama.addEventListener('click', detectAndRenderOllamaModels);
-}
-
-function renderApiUsageInfo() {
-  if (!apiUsageInfo) return;
-  const p = providerSelect.value;
-  const u = brain.getApiUsage();
-  if (p === 'offline') {
-    apiUsageInfo.textContent = 'Modo Offline: 100% local, sem uso de API.';
-    return;
-  }
-  const extra =
-    p === 'ollama'
-      ? 'Ollama local não consome cota de nuvem.'
-      : u.cloudBackoffUntil > Date.now()
-        ? `Pausa automática por limite (429): ${u.lastCloudError || 'aguardando alguns minutos'}.`
-        : 'Economia ativa: pausa pensamentos na nuvem se você trocar de aba ou ficar ausente.';
-  apiUsageInfo.textContent = `Hoje: ${u.chatCalls} no chat · ${u.autoCalls} pensamentos autônomos. ${extra}`;
-}
-
-function syncSettingsForm() {
-  const s = brain.settings;
-  providerSelect.value = s.provider;
-  apiKeyInput.value = s.apiKey || '';
-  ollamaUrlInput.value = s.ollamaUrl || 'http://localhost:11434';
-  ollamaModelInput.value = s.ollamaModel || 'gemma3:4b';
-  cloudModelInput.value =
-    s.model || (s.provider === 'openai' ? 'gpt-4o-mini' : 'gemini-3.5-flash-lite');
-  if (autonomyModeSelect) {
-    autonomyModeSelect.value = s.autonomyMode || 'equilibrado';
-  }
-  settingsStatus.textContent = '';
-  updateProviderFields();
-}
-
-function updateProviderFields(detectOllama = true) {
-  const p = providerSelect.value;
-  apiKeyGroup.classList.toggle('hidden', p !== 'gemini' && p !== 'openai');
-  modelGroup.classList.toggle('hidden', p !== 'gemini' && p !== 'openai');
-  ollamaGroup.classList.toggle('hidden', p !== 'ollama');
-
-  if (p === 'gemini') {
-    apiKeyLabel.textContent = 'Google Gemini API Key';
-    if (!cloudModelInput.value || cloudModelInput.value.startsWith('gpt') || cloudModelInput.value === 'gemini-2.5-flash') {
-      cloudModelInput.value = 'gemini-3.5-flash-lite';
-    }
-    if (modelHint) {
-      modelHint.textContent =
-        'Recomendado (cota grátis): gemini-3.5-flash-lite (rápido e econômico) ou gemini-3.5-flash.';
-    }
-  } else if (p === 'openai') {
-    apiKeyLabel.textContent = 'OpenAI API Key';
-    if (!cloudModelInput.value || cloudModelInput.value.startsWith('gemini')) {
-      cloudModelInput.value = 'gpt-4o-mini';
-    }
-    if (modelHint) {
-      modelHint.textContent = 'Recomendado: gpt-4o-mini (rápido e econômico).';
-    }
-  } else if (modelHint) {
-    modelHint.textContent = '';
-  }
-
-  if (p === 'ollama' && detectOllama) {
-    detectAndRenderOllamaModels();
-  }
-
-  if (autonomyHint && autonomyModeSelect) {
-    const mode = autonomyModeSelect.value;
-    if (mode === 'economico') {
-      autonomyHint.textContent =
-        'Econômico: 0 chamadas autônomas em Gemini/OpenAI (100% da cota fica pro chat); emoções e curiosidade rodam localmente.';
-    } else if (mode === 'intenso') {
-      autonomyHint.textContent =
-        'Vivo: pensamentos mais frequentes da IA (excelente no Ollama local grátis; usa mais cota se estiver em Gemini/OpenAI).';
-    } else {
-      autonomyHint.textContent =
-        'Equilibrado (fiel ao vídeo): mente local contínua + pensamentos espaçados na IA, com pausa automática fora da aba.';
-    }
-  }
-
-  renderApiUsageInfo();
 }
 
 providerSelect.addEventListener('change', () => updateProviderFields(true));
 if (autonomyModeSelect) {
   autonomyModeSelect.addEventListener('change', () => updateProviderFields(false));
-}
-
-function readSettingsFromForm() {
-  return {
-    provider: providerSelect.value,
-    apiKey: apiKeyInput.value.trim(),
-    model: cloudModelInput.value.trim(),
-    ollamaUrl: ollamaUrlInput.value.trim(),
-    ollamaModel: ollamaModelInput.value.trim(),
-    autonomyMode: autonomyModeSelect ? autonomyModeSelect.value : 'equilibrado',
-  };
 }
 
 btnTestSettings.addEventListener('click', async () => {
@@ -5096,6 +4981,10 @@ btnTestSettings.addEventListener('click', async () => {
 btnSaveSettings.addEventListener('click', () => {
   const nextSettings = readSettingsFromForm();
   brain.saveSettings(nextSettings);
+  lastAiFallbackError = '';
+  if (graphicsModeSelect) {
+    applyGraphicsMode(graphicsModeSelect.value === 'light');
+  }
   updateHUD();
   if (nextSettings.provider === 'ollama') {
     brain.warmupOllama();
@@ -5327,6 +5216,7 @@ let lastRenderedAt = 0;
 let emaFrameMs = 16.7;
 let qualityScale = 1.0;
 let governorElapsed = 0;
+if (lightModeEnabled) applyGraphicsMode(true);
 
 function animate(nowMs = performance.now()) {
   requestAnimationFrame(animate);
@@ -5338,8 +5228,9 @@ function animate(nowMs = performance.now()) {
     return;
   }
 
+  const effectiveMinFrameMs = lightModeEnabled ? 33.3 : targetMinFrameMs;
   const sinceLast = nowMs - lastRenderedAt;
-  if (lastRenderedAt > 0 && sinceLast < targetMinFrameMs) {
+  if (lastRenderedAt > 0 && sinceLast < effectiveMinFrameMs) {
     return;
   }
   lastRenderedAt = nowMs;
@@ -5347,8 +5238,8 @@ function animate(nowMs = performance.now()) {
   const dt = Math.min(clock.getDelta(), 0.05);
   const elapsed = clock.elapsedTime;
 
-  // Track real frame pacing & automatically trim pixel ratio if GPU/CPU gets stressed (e.g. Ollama running concurrently!)
-  if (sinceLast > 0 && sinceLast < 500) {
+  // Track real frame pacing & automatically trim pixel ratio if GPU/CPU gets stressed (skip when locked in Modo Leve)
+  if (!lightModeEnabled && sinceLast > 0 && sinceLast < 500) {
     emaFrameMs = emaFrameMs * 0.92 + sinceLast * 0.08;
     governorElapsed += dt;
     if (governorElapsed >= 1.6) {
@@ -5446,7 +5337,7 @@ function animate(nowMs = performance.now()) {
     }
   }
 
-  character.update(dt, elapsed);
+  character.update(dt, elapsed, world.camera.position);
 
   // Keep any held ball cleanly cradled right between her two floating hands!
   if (heldBallId) {

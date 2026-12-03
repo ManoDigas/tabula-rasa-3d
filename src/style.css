@@ -926,6 +926,23 @@ body.placing-object #scene {
   animation: cameraBonkShake 0.32s ease-out;
 }
 
+.icon-btn.has-warning {
+  border-color: #c95a42;
+  background: #fff4ef;
+  color: #8f2d18;
+}
+
+@keyframes thinkingPulse {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 1; }
+}
+
+.speech-bubble.thinking-state #speech-text {
+  letter-spacing: 3px;
+  font-weight: 700;
+  animation: thinkingPulse 1.15s ease-in-out infinite;
+}
+
 @media (max-width: 960px) {
   #stage-label,
   #stage-label + .divider {

@@ -1235,7 +1235,7 @@ describe('Surface Placement, Scene Cleanup Safety, Anticipatory Emotions & Expan
     assert.equal(isGoalValidForWorld('place_ball_on_surface', emptySnap), false);
     for (let i = 0; i < 20; i++) {
       const picked = mind.pickNextProject(emptySnap, { grudge: 0, affection: 1 });
-      assert.ok(['watch_edge', 'check_on_player', 'rest_quietly'].includes(picked));
+      assert.ok(['watch_edge', 'check_on_player', 'rest_quietly', 'run_around'].includes(picked));
     }
 
     // Portuguese ball-on-surface command parsing + target surface detection + new emotion tags
@@ -1243,9 +1243,18 @@ describe('Surface Placement, Scene Cleanup Safety, Anticipatory Emotions & Expan
     assert.equal(parseTargetSurfaceKind('coloca a bola em cima do bloco'), 'block');
     assert.equal(parseTargetSurfaceKind('equilibra a bola no banco de madeira'), 'bench');
     assert.equal(parseTargetSurfaceKind('bota a bola na pedra'), 'rock');
-    assert.equal(parseTargetSurfaceKind('coloca a bola encima da caixa'), 'mailbox');
+    assert.equal(parseTargetSurfaceKind('coloca a bola encima da caixa'), 'block');
+    assert.equal(parseTargetSurfaceKind('coloca a bola encima da caixa de correio'), 'mailbox');
 
-    const resMailboxOffline = await brain.respond('colocar a bola encima da caixa', {
+    const resBoxOffline = await brain.respond('colocar a bola encima da caixa', {
+      ballCount: 1,
+      placeableSurfaceCount: 4,
+      customObjects: [{ id: 'ball_1', name: 'bola' }],
+    });
+    assert.equal(resBoxOffline.action, 'place_ball_on_surface');
+    assert.equal(resBoxOffline.actionArg, 'block');
+
+    const resMailboxOffline = await brain.respond('colocar a bola encima da caixa de correio', {
       ballCount: 1,
       placeableSurfaceCount: 4,
       customObjects: [{ id: 'ball_1', name: 'bola' }],
@@ -1253,14 +1262,14 @@ describe('Surface Placement, Scene Cleanup Safety, Anticipatory Emotions & Expan
     assert.equal(resMailboxOffline.action, 'place_ball_on_surface');
     assert.equal(resMailboxOffline.actionArg, 'mailbox');
 
-    // Guard: even if Ollama misreads "caixa" as open_mailbox, disambiguation overrides to place_ball_on_surface
+    // Guard: even if Ollama misreads "caixa" as open_mailbox, disambiguation overrides to place_ball_on_surface (block)
     const disambig = brain.parseNaturalTaggedReply(
       '[curiosa] vou ver o correio. | abrir_caixa',
       'coloca a bola encima da caixa',
       { ballCount: 1, placeableSurfaceCount: 4 }
     );
     assert.equal(disambig.action, 'place_ball_on_surface');
-    assert.equal(disambig.actionArg, 'mailbox');
+    assert.equal(disambig.actionArg, 'block');
     assert.doesNotMatch(disambig.reply, /correio/i);
 
     // Normal mailbox request still works cleanly

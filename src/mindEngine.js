@@ -24,7 +24,7 @@ export const MOOD_DECAY_SECONDS = {
   focused: 18,
   worried: 18,
   thinking: 20,
-  flustered: 24,
+  flustered: 7,
   curious: 30,
   bored: 34,
   happy: 34,
@@ -71,7 +71,7 @@ export function computeWorldSnapshot(world, character, customObjects = [], mind 
     const baseY = blk.halfS || 0.23;
     const approxLayer = Math.max(1, Math.round((blk.y - baseY) / (baseY * 1.9)) + 1);
     if (approxLayer > maxTowerHeight) maxTowerHeight = approxLayer;
-    if (blk.y > baseY + 0.18) stackedBlockCount += 1;
+    if (blk.y > baseY * 2.1) stackedBlockCount += 1;
   }
 
   // Count loose (unstacked) ground blocks and blocks arranged near the mailbox
@@ -166,16 +166,42 @@ export function computeWorldSnapshot(world, character, customObjects = [], mind 
     };
   };
   const visibleBalls = balls.filter((ball) => !ball.held).map(describeBallLocation);
+  // Compute camera-relative screen axes on XZ so "à esquerda / à direita / na frente / atrás" matches what the user sees!
+  const camPos = world?.camera?.position;
+  let fwdX = 0;
+  let fwdZ = -1;
+  let rightX = 1;
+  let rightZ = 0;
+  if (camPos && Number.isFinite(camPos.x) && Number.isFinite(camPos.z)) {
+    const toTargetX = charPos.x - camPos.x;
+    const toTargetZ = charPos.z - camPos.z;
+    const fLen = Math.hypot(toTargetX, toTargetZ) || 1;
+    fwdX = toTargetX / fLen;
+    fwdZ = toTargetZ / fLen;
+    // Right vector in Three.js XZ plane: forward × up(0,1,0) = (-fwdZ, 0, fwdX)
+    rightX = -fwdZ;
+    rightZ = fwdX;
+  }
+
+  const describeRelativeDir = (dx, dz, distance) => {
+    if (distance < 1.15) return 'bem pertinho';
+    const localRight = dx * rightX + dz * rightZ;
+    const localFwd = dx * fwdX + dz * fwdZ;
+    const horiz = Math.abs(localRight) > 0.65 ? (localRight < 0 ? 'à esquerda' : 'à direita') : '';
+    const depth = Math.abs(localFwd) > 0.65 ? (localFwd > 0 ? 'mais pro fundo' : 'mais pra frente') : '';
+    const dir = [horiz, depth].filter(Boolean).join(', ') || 'ali do lado';
+    const prox = distance < 2.4 ? 'perto' : distance > 5.0 ? 'mais longe' : 'por ali';
+    return `${dir} (${prox})`;
+  };
+
   const describeObjectLocation = (obj) => {
     const dx = obj.x - charPos.x;
     const dz = obj.z - charPos.z;
     const distance = Math.hypot(dx, dz);
-    const horizontal = Math.abs(dx) > Math.abs(dz) ? (dx < 0 ? 'à esquerda' : 'à direita') : '';
-    const depth = Math.abs(dz) > Math.abs(dx) ? (dz < 0 ? 'atrás' : 'à frente') : '';
     return {
       id: obj.id,
       name: obj.label || 'objeto',
-      location: `${[horizontal, depth].filter(Boolean).join(' e ') || 'bem perto'}, a ${distance.toFixed(1)} passos`,
+      location: describeRelativeDir(dx, dz, distance),
       x: Number(obj.x.toFixed(2)),
       z: Number(obj.z.toFixed(2)),
     };
@@ -233,13 +259,15 @@ export function computeWorldSnapshot(world, character, customObjects = [], mind 
     // Keep the most recent confirmed interaction explicit so the dialogue model
     // does not have to infer the touched object from a loose event list.
     lastInteraction: mind ? mind.getRecentEventSummaries(1)[0] || null : null,
+    lastActionOutcome: mind ? mind.getLastActionOutcome() : null,
     actionState: mind
       ? {
           phase: mind.currentProject ? 'in_progress' : mind.lastCompletedProject ? 'completed' : 'idle',
           action: mind.currentProject || mind.lastCompletedProject || null,
           lastConfirmedEvent: mind.getRecentEventSummaries(1)[0] || null,
+          lastOutcome: mind.getLastActionOutcome(),
         }
-      : { phase: 'idle', action: null, lastConfirmedEvent: null },
+      : { phase: 'idle', action: null, lastConfirmedEvent: null, lastOutcome: null },
     worldTimeSeconds: mind ? mind.getWorldTimeSeconds() : 0,
     timeline: mind ? mind.getRecentTimeline(6) : [],
     secondsSinceUserChat: mind ? Math.round((Date.now() - mind.lastUserChatAt) / 1000) : 0,
@@ -403,11 +431,13 @@ export function isGoalValidForWorld(goal, snapshot = {}) {
     return (snapshot.totalNotableThings ?? 1) > 0;
   }
   if (goal === 'build_tower') {
-    return (snapshot.blockCount ?? 0) >= 2 && (snapshot.maxTowerHeight ?? 1) < 3;
+    const maxTowerTarget = Math.max(2, snapshot.blockCount ?? 3);
+    return (snapshot.blockCount ?? 0) >= 2 && (snapshot.maxTowerHeight ?? 1) < maxTowerTarget;
   }
   if (goal === 'gather_near_mailbox') {
     if (snapshot.hasMailbox === false) return false;
-    if ((snapshot.maxTowerHeight ?? 1) >= 3) return false;
+    const maxTowerTarget = Math.max(3, snapshot.blockCount ?? 3);
+    if ((snapshot.maxTowerHeight ?? 1) >= maxTowerTarget) return false;
     if ((snapshot.blocksNearMailbox ?? 0) >= 2) return false;
     const looseFar = snapshot.looseBlocksFarFromMailbox;
     if (typeof looseFar === 'number') return looseFar > 0;
@@ -420,8 +450,11 @@ export function isGoalValidForWorld(goal, snapshot = {}) {
     const hasMovable = (snapshot.looseBlockCount ?? 0) > 0 || (snapshot.ballCount ?? 0) > 0;
     return hasMovable && (snapshot.placeableSurfaceCount ?? 0) > 0;
   }
-  if (goal === 'observe_surroundings') {
+  if (goal === 'observe_surroundings' || goal === 'admire_object') {
     return (snapshot.totalNotableThings ?? 0) > 0 || (snapshot.rockCount ?? 0) > 0;
+  }
+  if (goal === 'run_around') {
+    return true;
   }
   if (goal === 'investigate_orb') {
     return snapshot.hasOrb !== false;
@@ -476,6 +509,39 @@ export class MindEngine {
     this.lastUserChatAt = Date.now();
     this.pendingTrigger = null; // High-signal world event waiting for a thought/curiosity reaction
     this.lastEventReactionAt = 0;
+    this.lastActionOutcome = null;
+  }
+
+  /**
+   * Records the physical outcome of an executed action ('succeeded' | 'failed' | 'interrupted')
+   * so the LLM and offline mind get closed-loop perception of what actually happened.
+   */
+  recordActionOutcome(action, status = 'succeeded', detail = '', meta = {}) {
+    if (!action) return null;
+    const now = meta.nowMs || Date.now();
+    const validStatus = ['succeeded', 'failed', 'interrupted'].includes(status) ? status : 'succeeded';
+    this.lastActionOutcome = {
+      action,
+      status: validStatus,
+      target: meta.target || null,
+      detail: String(detail || '').trim(),
+      at: now,
+      elapsedSeconds: Math.max(0, Number(((now - this.worldStartedAt) / 1000).toFixed(1))),
+    };
+    if (validStatus === 'succeeded') {
+      this.valence = clamp(this.valence + 0.06, -1, 1);
+    } else if (validStatus === 'failed' || validStatus === 'interrupted') {
+      this.valence = clamp(this.valence - 0.06, -1, 1);
+    }
+    return this.lastActionOutcome;
+  }
+
+  getLastActionOutcome(nowMs = Date.now()) {
+    if (!this.lastActionOutcome) return null;
+    return {
+      ...this.lastActionOutcome,
+      ageSeconds: Math.max(0, Number(((nowMs - this.lastActionOutcome.at) / 1000).toFixed(1))),
+    };
   }
 
   markUserActivity(nowMs = Date.now()) {
@@ -821,7 +887,17 @@ export class MindEngine {
       add('play_with_ball', 2.15 * (0.6 + this.energy) * boredomBoost);
     }
 
-    // 4d. Observing an interesting object or elevated ball in the environment
+    // 4d. Admiring & circling around objects (walking around while looking closely & crouching for low items!)
+    if (isGoalValidForWorld('admire_object', snapshot)) {
+      add('admire_object', 2.45 * (0.65 + this.curiosity) * boredomBoost);
+    }
+
+    // 4e. Occasional playful little jog ("corridinha") only when energetic — keeps running feeling special!
+    if (isGoalValidForWorld('run_around', snapshot) && this.energy > 0.58) {
+      add('run_around', 0.55 * (0.4 + this.energy));
+    }
+
+    // 4f. Observing an interesting object or elevated ball in the environment
     if (isGoalValidForWorld('observe_surroundings', snapshot)) {
       add('observe_surroundings', 1.35 * (0.6 + this.curiosity));
     }
@@ -858,8 +934,8 @@ export class MindEngine {
       add('draw_on_easel', (!snapshot.easelSubject ? 1.75 : 0.9) * (0.6 + this.curiosity) * boredomBoost);
     }
 
-    // 9. Quiet reflective pause (lower weight when bored so she explores more freely!)
-    add('rest_quietly', this.energy < 0.45 ? 2.2 : (this.boredom || 0) > 0.55 ? 0.65 : 1.3);
+    // 9. Quiet reflective pause (kept light so she stays visibly active and curious!)
+    add('rest_quietly', this.energy < 0.35 ? 1.1 : 0.38);
 
     const total = weights.reduce((acc, item) => acc + item.w, 0);
     let r = Math.random() * total;
@@ -1005,17 +1081,24 @@ export class MindEngine {
       return pick([
         {
           thought: 'ei... eu perdi a conta.',
-          speech: 'ei... perdi a conta.',
-          emotion: 'grudge',
-          marker: 'anger',
-          goal: 'count_things',
-        },
-        {
-          thought: 'espera... isso não tava ali antes.',
-          speech: 'espera... mudou?',
+          speech: Math.random() < 0.65 ? 'ei... perdi a conta.' : null,
           emotion: 'confused',
           marker: '!?',
           goal: 'count_things',
+        },
+        {
+          thought: 'calma, eu tava contando.',
+          speech: Math.random() < 0.55 ? 'calma, eu tava contando.' : null,
+          emotion: 'confused',
+          marker: '!?',
+          goal: 'count_things',
+        },
+        {
+          thought: 'você mexeu bem no meio da conta...',
+          speech: null,
+          emotion: 'confused',
+          marker: '!?',
+          goal: 'check_on_player',
         },
       ]);
     }

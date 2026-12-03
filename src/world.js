@@ -442,7 +442,8 @@ export function createWorld(canvas) {
   flagPivot.position.set(0.16, 1.24, 0.21);
   mailboxGroup.add(flagPivot);
 
-  const flagMat = createToonMaterial(0xd0cfca);
+  // Dedicated material (bypasses toonMaterialCache) because flagMat.color mutates dynamically when letters arrive
+  const flagMat = createToonMaterial(0xd0cfca, { name: 'mailbox-flag' });
   const flagStem = new THREE.Mesh(new THREE.BoxGeometry(0.038, 0.24, 0.038), flagMat);
   flagStem.position.set(0, 0.12, 0);
   addUniformOutline(flagStem, 0.015);
@@ -1596,39 +1597,124 @@ export function createWorld(canvas) {
     rippleTimer = 0.55;
   }
 
-  // --- Live 3D Placement Ghost Ring (shown while placing a new object!) ---
+  // --- Live 3D Placement Ghost & Surface Highlight (shown while dragging balls/blocks!) ---
   const ghostGroup = new THREE.Group();
   ghostGroup.visible = false;
   scene.add(ghostGroup);
 
-  const ghostOuter = new THREE.Mesh(
-    new THREE.RingGeometry(0.42, 0.49, 36),
-    new THREE.MeshBasicMaterial({ color: INK_COLOR, side: THREE.DoubleSide })
-  );
+  const ghostCircleGroup = new THREE.Group();
+  ghostGroup.add(ghostCircleGroup);
+
+  const ghostOuterMat = new THREE.MeshBasicMaterial({
+    color: INK_COLOR,
+    transparent: true,
+    opacity: 0.85,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  const ghostOuter = new THREE.Mesh(new THREE.RingGeometry(0.86, 1.0, 32), ghostOuterMat);
   ghostOuter.rotation.x = -Math.PI / 2;
-  ghostOuter.position.y = 0.03;
+  ghostOuter.position.y = 0.012;
   ghostOuter.raycast = () => {};
-  ghostGroup.add(ghostOuter);
+  ghostCircleGroup.add(ghostOuter);
 
-  const ghostFill = new THREE.Mesh(
-    new THREE.CircleGeometry(0.42, 36),
-    new THREE.MeshBasicMaterial({
-      color: 0x2a9c5c,
-      transparent: true,
-      opacity: 0.18,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    })
-  );
+  const ghostFillMat = new THREE.MeshBasicMaterial({
+    color: 0x2a9c5c,
+    transparent: true,
+    opacity: 0.24,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  const ghostFill = new THREE.Mesh(new THREE.CircleGeometry(0.86, 32), ghostFillMat);
   ghostFill.rotation.x = -Math.PI / 2;
-  ghostFill.position.y = 0.028;
+  ghostFill.position.y = 0.010;
   ghostFill.raycast = () => {};
-  ghostGroup.add(ghostFill);
+  ghostCircleGroup.add(ghostFill);
 
-  function setPlacementGhost(visible, x = 0, z = 0) {
+  const ghostSquareGroup = new THREE.Group();
+  ghostSquareGroup.visible = false;
+  ghostGroup.add(ghostSquareGroup);
+
+  const ghostSquareFill = new THREE.Mesh(new THREE.PlaneGeometry(2.0, 2.0), ghostFillMat);
+  ghostSquareFill.rotation.x = -Math.PI / 2;
+  ghostSquareFill.position.y = 0.010;
+  ghostSquareFill.raycast = () => {};
+  ghostSquareGroup.add(ghostSquareFill);
+
+  const ghostSquareOutline = new THREE.LineLoop(
+    new THREE.BufferGeometry().setFromPoints([
+      new THREE.Vector3(-1, 0.013, -1),
+      new THREE.Vector3(1, 0.013, -1),
+      new THREE.Vector3(1, 0.013, 1),
+      new THREE.Vector3(-1, 0.013, 1),
+    ]),
+    new THREE.LineBasicMaterial({ color: INK_COLOR, transparent: true, opacity: 0.85 })
+  );
+  ghostSquareOutline.raycast = () => {};
+  ghostSquareGroup.add(ghostSquareOutline);
+
+  // Subtle vertical drop guide from dragged object down to the landing spot
+  const ghostStemGeo = new THREE.BufferGeometry().setFromPoints([
+    new THREE.Vector3(0, 0.015, 0),
+    new THREE.Vector3(0, 1.0, 0),
+  ]);
+  const ghostStemMat = new THREE.LineBasicMaterial({
+    color: INK_COLOR,
+    transparent: true,
+    opacity: 0.35,
+  });
+  const ghostStem = new THREE.Line(ghostStemGeo, ghostStemMat);
+  ghostStem.raycast = () => {};
+  ghostGroup.add(ghostStem);
+
+  function setPlacementGhost(visible, x = 0, z = 0, options = {}) {
     ghostGroup.visible = Boolean(visible);
-    if (visible) {
-      ghostGroup.position.set(x, 0, z);
+    if (!visible) return;
+    const {
+      y = 0,
+      radius = 0.24,
+      shape = 'circle',
+      elevated = false,
+      objectY = y,
+      rotY = 0,
+    } = options;
+
+    ghostGroup.position.set(x, y, z);
+    const isSquare = shape === 'square';
+    ghostCircleGroup.visible = !isSquare;
+    ghostSquareGroup.visible = isSquare;
+
+    if (isSquare) {
+      ghostSquareGroup.scale.set(radius, 1, radius);
+      ghostSquareGroup.rotation.y = rotY;
+    } else {
+      ghostCircleGroup.scale.set(radius, 1, radius);
+    }
+
+    if (elevated) {
+      ghostFillMat.color.setHex(0x2a9c5c);
+      ghostFillMat.opacity = 0.28;
+      ghostOuterMat.color.setHex(0x1f7a47);
+      ghostOuterMat.opacity = 0.92;
+      ghostSquareOutline.material.color.setHex(0x1f7a47);
+      ghostSquareOutline.material.opacity = 0.92;
+      ghostStemMat.color.setHex(0x2a9c5c);
+      ghostStemMat.opacity = 0.55;
+    } else {
+      ghostFillMat.color.setHex(INK_COLOR);
+      ghostFillMat.opacity = 0.08;
+      ghostOuterMat.color.setHex(INK_COLOR);
+      ghostOuterMat.opacity = 0.48;
+      ghostSquareOutline.material.color.setHex(INK_COLOR);
+      ghostSquareOutline.material.opacity = 0.48;
+      ghostStemMat.color.setHex(INK_COLOR);
+      ghostStemMat.opacity = 0.24;
+    }
+
+    const dropHeight = Math.max(0, objectY - y);
+    ghostStem.visible = dropHeight > 0.06;
+    if (ghostStem.visible) {
+      ghostStem.scale.set(1, dropHeight, 1);
     }
   }
 

@@ -1,3 +1,56 @@
+import {
+  getOllamaEndpoint as providerGetOllamaEndpoint,
+  buildOllamaPayload as providerBuildOllamaPayload,
+  getOllamaProfile as providerGetOllamaProfile,
+  readOllamaResponse as providerReadOllamaResponse,
+} from './providers/ollamaProvider.js';
+import {
+  loadMemoryState,
+  saveMemoryState,
+  loadSettingsState,
+  saveSettingsState,
+} from './memory/memoryStore.js';
+import { closedWorldRules, personalityRules, actionRules } from './prompts/promptBlocks.js';
+import { OLLAMA_CHAT_SCHEMA, OLLAMA_AUTO_SCHEMA, OLLAMA_ACTION_TOOLS } from './providers/ollamaSchemas.js';
+import {
+  EMOTION_ENUM,
+  MARKER_ENUM,
+  MOVE_TO_ENUM,
+  CANONICAL_ACTIONS,
+  AUTONOMOUS_GOALS,
+  formatEnumChoices,
+  normalizeAutonomousResult,
+  applyUnifiedChatGuards,
+} from './providers/providerContract.js';
+import { normalizeStr, isReplyRefusal, isThinkingOllamaModel, supportsOllamaTools, stripThinkingBlocks } from './ai/textUtils.js';
+export { normalizeStr, isReplyRefusal, isThinkingOllamaModel, supportsOllamaTools, stripThinkingBlocks } from './ai/textUtils.js';
+import {
+  parseTargetSurfaceKind,
+  inferActionModifier,
+  validateAction as validateActionWithScene,
+  parseActionToken as parseActionTokenUtil,
+  parseAutonomousGoal as parseAutonomousGoalUtil,
+  inferActionFromText as inferActionFromTextUtil,
+} from './ai/actionParser.js';
+export { parseTargetSurfaceKind } from './ai/actionParser.js';
+import {
+  normalizeGeminiModelName,
+  buildGeminiGenerationConfig,
+  extractGeminiResponseText,
+  readGeminiErrorDetail,
+} from './providers/geminiHelpers.js';
+export {
+  normalizeGeminiModelName,
+  buildGeminiGenerationConfig,
+  extractGeminiResponseText,
+  readGeminiErrorDetail,
+} from './providers/geminiHelpers.js';
+import {
+  readLetterOffline as readLetterOfflineImpl,
+  respondOffline as respondOfflineImpl,
+} from './providers/offlineBrain.js';
+import { parseActionPlanFromText, sanitizeActionPlan } from './actions/actionQueue.js';
+
 const MEMORY_KEY = 'tabula_rasa_memory_v1';
 const SETTINGS_KEY = 'tabula_rasa_settings_v1';
 const API_USAGE_KEY = 'tabula_rasa_api_usage_v1';
@@ -45,26 +98,8 @@ function defaultSettings() {
   };
 }
 
-function normalizeStr(s) {
-  return String(s || '')
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '');
-}
-
 function pick(arr) {
   return arr[Math.floor(Math.random() * arr.length)];
-}
-
-export function parseTargetSurfaceKind(normText = '') {
-  const s = normalizeStr(normText);
-  if (/\b(caixa de correio|correio)\b/.test(s) || (/\bcaixa\b/.test(s) && !/\b(musica|carrossel)\b/.test(s))) {
-    return 'mailbox';
-  }
-  if (/\b(banco|banquinho|madeira|assento)\b/.test(s)) return 'bench';
-  if (/\b(pedra|pedras|rocha)\b/.test(s)) return 'rock';
-  if (/\b(bloco|blocos|cubo|cubos|torre|pilha)\b/.test(s)) return 'block';
-  return null;
 }
 
 export class AIBrain {
@@ -458,6 +493,9 @@ export class AIBrain {
         result = await this.callExternalLLM(cleaned, sceneContext, false);
       } catch (err) {
         console.warn('LLM falhou, usando modo offline:', err);
+        if (this.settings.provider === 'gemini' || this.settings.provider === 'openai') {
+          this.lastCloudError = err.message;
+        }
         result = this.respondOffline(cleaned, sceneContext);
         result.fallbackError = err.message;
       }
@@ -532,7 +570,7 @@ export class AIBrain {
     if (this.settings.provider !== 'offline') {
       try {
         result = await this.callExternalLLM(
-          'Acabou de cair uma bola pequena rolando e quicando na plataforma. Reaja em 1 a 4 palavras (ex: "por que isso mexe", "...", "o que é isso").',
+          'Acabou de aparecer uma bola nova rolando na plataforma (a pessoa colocou ela pra você). Reaja em 1 a 4 palavras de curiosidade ou surpresa (nunca peça pra não tirar).',
           sceneContext,
           true
         );
@@ -594,896 +632,37 @@ export class AIBrain {
    * The model may suggest an action, but only the current scene can authorize it.
    */
   validateAction(action, actionArg = null, sceneContext = {}) {
-    const allowed = new Set([
-      'count_things', 'gather_near_mailbox', 'stack_blocks', 'knock_blocks', 'bring_block',
-      'kick_ball', 'carry_ball', 'place_ball_on_surface', 'poke_orb', 'open_mailbox',
-      'push_rock', 'peek_edge', 'hop', 'spin', 'wave', 'come_closer', 'turn_away',
-      'play_tictactoe', 'stop_tictactoe', 'wind_music_box', 'sit_bench', 'draw_easel',
-      'throw_block_at_camera',
-    ]);
-    if (!allowed.has(action)) return { ok: false, action: null, reason: 'ação desconhecida' };
-
-    const has = (key, fallback = false) => Boolean(sceneContext[key] ?? fallback);
-    const blocks = Number(sceneContext.blockCount ?? sceneContext.blocks?.length ?? 0);
-    const balls = Number(sceneContext.ballCount ?? sceneContext.balls?.length ?? 0);
-    const hasProp = (kind, key) => has(key) || has(`has${kind[0].toUpperCase()}${kind.slice(1)}`);
-
-    if (['stack_blocks', 'knock_blocks', 'bring_block', 'gather_near_mailbox'].includes(action) && blocks < 1) {
-      return { ok: false, action: null, reason: 'não há blocos disponíveis' };
-    }
-    if (['kick_ball', 'carry_ball', 'place_ball_on_surface'].includes(action) && balls < 1) {
-      return { ok: false, action: null, reason: 'não há bolas disponíveis' };
-    }
-    if (action === 'place_ball_on_surface') {
-      const validTarget = ['mailbox', 'bench', 'rock', 'block'].includes(actionArg);
-      const surfaces = Number(sceneContext.placeableSurfaceCount ?? 0);
-      if (!validTarget || (surfaces === 0 && !sceneContext.customObjects?.length)) {
-        return { ok: false, action: null, reason: 'superfície inválida ou indisponível' };
-      }
-    }
-    if (action === 'draw_easel' && !hasProp('easel', 'easelPresent')) {
-      return { ok: false, action: null, reason: 'cavalete indisponível' };
-    }
-    if (action === 'sit_bench' && !hasProp('bench', 'benchPresent')) {
-      return { ok: false, action: null, reason: 'banco indisponível' };
-    }
-    if (action === 'wind_music_box' && !hasProp('musicBox', 'musicBoxPresent')) {
-      return { ok: false, action: null, reason: 'caixinha de música indisponível' };
-    }
-    if (action === 'open_mailbox' && !hasProp('mailbox', 'hasMailbox')) {
-      return { ok: false, action: null, reason: 'caixa de correio indisponível' };
-    }
-    if (action === 'poke_orb' && !hasProp('orb', 'hasOrb')) {
-      return { ok: false, action: null, reason: 'esfera indisponível' };
-    }
-    if (action === 'push_rock' && Number(sceneContext.rockCount ?? (sceneContext.hasRock ? 1 : 0)) < 1) {
-      return { ok: false, action: null, reason: 'pedra indisponível' };
-    }
-    if (action === 'throw_block_at_camera' && blocks < 1) {
-      return { ok: false, action: null, reason: 'não há bloco para arremessar' };
-    }
-    return { ok: true, action, actionArg };
+    return validateActionWithScene(action, actionArg, sceneContext);
   }
 
   // =========================================================================
   // AUTHENTIC DEADPAN / MOOPY OFFLINE PERSONALITY (NO WORD-QUIZ NAGGING!)
   // =========================================================================
   readLetterOffline(sender, body) {
-    const norm = normalizeStr(body);
-
-    if (/\b(chata|feia|burra|idiota|odeio|lixo|horrivel|inutil|cala a boca)\b/.test(norm)) {
-      return {
-        reply: 'não olha pra mim.',
-        emotion: 'grudge',
-        affectionDelta: -3,
-        grudgeDelta: 4,
-        grudgeReason: 'mandou uma carta ruim',
-        moveTo: 'player', // Stares deadpan glare at camera!
-      };
-    }
-
-    if (this.memory.grudge > 0 && /desculp|perdo|foi mal|sinto muito|saudade|amo|gosto/.test(norm)) {
-      return {
-        reply: '...tá bom.',
-        emotion: 'flustered',
-        marker: 'sweat',
-        affectionDelta: 3,
-        grudgeDelta: -10,
-        episode: 'aceitou desculpas por carta.',
-        moveTo: 'player',
-      };
-    }
-
-    if (/saudade|amo|gosto|carinho|obrigad|fofa|amig|especial/.test(norm)) {
-      return {
-        reply: this.pickFresh(['...obrigada.', 'não precisava.', 'hm. gostei.']),
-        emotion: Math.random() < 0.5 ? 'happy' : 'flustered',
-        marker: Math.random() < 0.5 ? 'heart' : 'sweat',
-        affectionDelta: 3,
-        grudgeDelta: -2,
-        moveTo: 'player',
-      };
-    }
-
-    return {
-      reply: pick(['quem mandou?', 'estranho.', '...tá.', 'eu li.']),
-      emotion: 'neutral',
-      affectionDelta: 1,
-      moveTo: 'player',
-    };
+    return readLetterOfflineImpl.call(this, sender, body);
   }
 
   respondOffline(text, sceneContext = {}) {
-    const lower = text.toLowerCase().trim();
-    const norm = normalizeStr(lower);
-
-    // 1. Insults / Mean / Mocking -> REAL PERSISTENT GRUDGE (\ / angry glare + camera block throw at high grudge!)
-    const meanMatch = norm.match(
-      /\b(chata|feia|burra|idiota|odeio|inutil|cala a boca|lixo|horrivel|estupida|irritante|boba|ridicula|tonta|patetica|sai daqui|estranha demais|ninguem gosta|voce nao serve|nao gosto de voce)\b/
-    );
-    if (meanMatch) {
-      const nextGrudge = Math.min(10, this.memory.grudge + 3);
-      const shouldHurlBlock = nextGrudge >= 6 && (sceneContext.blockCount ?? 3) > 0;
-      return {
-        reply: shouldHurlBlock
-          ? this.pickFresh(['pronto. satisfeito?', 'para de olhar pra mim.', 'chega.'])
-          : nextGrudge >= 6
-            ? null
-            : this.pickFresh(['não olha pra mim.', '...', 'sai.', 'que saco você.']),
-        silent: !shouldHurlBlock && nextGrudge >= 6,
-        emotion: 'grudge',
-        marker: 'anger',
-        affectionDelta: -2,
-        grudgeDelta: 3,
-        grudgeReason: `disse "${meanMatch[1]}"`,
-        episode: `guardou rancor ("${meanMatch[1]}").`,
-        moveTo: 'player', // Locks the fierce \ / angry glare directly onto the camera!
-        action: shouldHurlBlock ? 'throw_block_at_camera' : null,
-      };
-    }
-
-    // 2. Apologies when holding a grudge
-    if (
-      this.memory.grudge > 0 &&
-      /\b(desculp\w*|perdo\w*|foi mal|sinto muito|errei|nao quis|nao vou mais)\b/.test(norm)
-    ) {
-      if (this.memory.grudge <= 4) {
-        return {
-          reply: pick(['...tá.', 'não faz de novo.', 'hm. tá bom.']),
-          emotion: 'sad',
-          affectionDelta: 1,
-          grudgeDelta: -10,
-          episode: 'deixou o rancor pra lá.',
-          moveTo: 'player',
-        };
-      }
-      return {
-        reply: 'não adianta ainda.',
-        emotion: 'grudge',
-        grudgeDelta: -3,
-        moveTo: 'player',
-      };
-    }
-
-    // 3. Active Grudge State -> Silent glare treatment or ultra-blunt brush-off!
-    if (this.memory.grudge >= 3) {
-      if (/\b(fofa|linda|gosto de voce|amo|querida|desculpa)\b/.test(norm)) {
-        const rem = Math.max(0, this.memory.grudge - 2);
-        if (rem < 3) {
-          return {
-            reply: '...tanto faz. tá.',
-            emotion: 'flustered',
-            marker: 'sweat',
-            grudgeDelta: -3,
-            moveTo: 'player',
-          };
-        }
-        return {
-          reply: 'não fala comigo.',
-          emotion: 'grudge',
-          grudgeDelta: -1,
-          moveTo: 'away',
-        };
-      }
-
-      // 50% complete silent glare straight at the camera (exact Moopy "counting things." vibe!)
-      const silentGlare = Math.random() < 0.5;
-      return {
-        reply: silentGlare ? null : pick(['...', 'não.', 'não olha pra mim.', 'tanto faz.']),
-        silent: silentGlare,
-        emotion: 'grudge',
-        moveTo: Math.random() < 0.7 ? 'player' : 'away',
-      };
-    }
-
-    // 4. Naming her (calm, deadpan acceptance)
-    const nameMatch = text.match(
-      /(?:(?:o )?seu(?: nome)? (?:é|e|vai ser|sera|será)|vou te chamar de|te chamo de|pode se chamar|voc[eê] se chama|te dar o nome de)\s+([A-Za-zÀ-ÿ0-9_-]{2,24})/i
-    );
-    if (nameMatch) {
-      const n = nameMatch[1].trim();
-      return {
-        reply: `${n.toLowerCase()}. tá bom.`,
-        emotion: 'neutral',
-        herName: n,
-        affectionDelta: 2,
-        moveTo: 'player',
-      };
-    }
-
-    // 5. User says their name
-    const userNameMatch = text.match(
-      /(?:meu nome (?:é|e)|me chamo|pode me chamar de)\s+([A-Za-zÀ-ÿ0-9_-]{2,24})/i
-    );
-    if (userNameMatch) {
-      const u = userNameMatch[1].trim();
-      return {
-        reply: `tá. ${u.toLowerCase()}.`,
-        emotion: 'neutral',
-        userName: u,
-        affectionDelta: 1,
-        moveTo: 'player',
-      };
-    }
-
-    // 6. "Sentiu minha falta?" / "Tava com saudade?" (exact "I missed you." beat!)
-    if (/sentiu minha falta|com saudade|tava esperando|me esperou/.test(norm)) {
-      if (this.memory.affection < 4) {
-        return {
-          reply: 'não.',
-          emotion: 'neutral',
-          affectionDelta: 1,
-          moveTo: 'away', // Turns completely away deadpan!
-        };
-      }
-      return {
-        reply: pick(['...um pouco.', 'talvez.', 'não olha pra mim.']),
-        emotion: Math.random() < 0.5 ? 'sad' : 'flustered',
-        marker: Math.random() < 0.5 ? null : 'sweat',
-        affectionDelta: 2,
-        moveTo: 'player',
-      };
-    }
-
-    // 7. Compliments / Affection -> Flustered (> < + blush + sweat) or rare soft happy (^ ^ + black heart)!
-    if (/\b(fofa|linda|bonita|legal|gosto de voce|amo|te adoro|querida|amiga|incrivel|bonitinha)\b/.test(norm)) {
-      const highBond = this.memory.affection >= 7;
-      if (highBond && Math.random() < 0.45) {
-        return {
-          reply: this.pickFresh(['...obrigada.', 'hm. eu também.']),
-          emotion: 'happy',
-          marker: 'heart',
-          affectionDelta: 2,
-          moveTo: 'player',
-        };
-      }
-      return {
-        reply: pick(['não fala isso.', 'não olha pra mim.', '...para.', 'tanto faz.']),
-        emotion: 'flustered',
-        marker: 'sweat',
-        affectionDelta: 2,
-        moveTo: 'player',
-      };
-    }
-
-    // 8. Goodbyes / Leaving -> Quiet wistful sadness ("I missed you." mood)
-    if (/\b(tchau|adeus|ate mais|vou embora|vou sair|preciso ir)\b/.test(norm)) {
-      return {
-        reply: this.memory.affection >= 4 ? 'você vai voltar?' : 'tá.',
-        emotion: 'sad',
-        moveTo: 'player',
-      };
-    }
-
-    // 9. Asking what she's thinking, doing, counting, or noticing ("counting things." beat!)
-    if (
-      /no que (voc[eê] |vc )?(est[aá] |t[aá] )?pensando|pensando em qu[eê]|o que passa na sua cabeca|seus pensamentos/.test(
-        norm
-      )
-    ) {
-      const lastT = sceneContext.lastThought || this.memory.innerThoughts?.[this.memory.innerThoughts.length - 1]?.text;
-      if (lastT) {
-        return {
-          reply: pick([`tava pensando... "${lastT}"`, `só pensando nisso: ${lastT}`, `nada grande. ${lastT}`]),
-          emotion: 'curious',
-          marker: null,
-          affectionDelta: 1,
-          moveTo: 'player',
-        };
-      }
-      return {
-        reply: pick(['tava tentando lembrar quantas coisas tem aqui.', 'tava olhando a esfera e pensando por que não cai.']),
-        emotion: 'thinking',
-        marker: null,
-        moveTo: 'player',
-      };
-    }
-
-    if (/^(conta|conte|pode contar|vai contar)\b.*(coisa|objeto|tudo|bloco|plataforma)?|\bconta(r)? (as )?coisas\b|\bconta(r)? tudo\b/.test(norm)) {
-      return {
-        reply: pick(['tá, vou contar tudo de novo.', 'deixa eu ir lá contar tudo.']),
-        emotion: 'curious',
-        affectionDelta: 1,
-        moveTo: 'player',
-        action: 'count_things',
-      };
-    }
-
-    if (
-      /quantas coisas|quantos objetos|quantos blocos|quantas bolas/.test(norm)
-    ) {
-      const blocks = sceneContext.blockCount ?? 3;
-      const balls = sceneContext.ballCount ?? (sceneContext.customObjects?.length || 0);
-      const total = sceneContext.totalNotableThings ?? blocks + 2 + balls;
-      if (/bloco/.test(norm)) {
-        const towerNote =
-          sceneContext.maxTowerHeight >= 3
-            ? 'todos os três empilhados.'
-            : sceneContext.maxTowerHeight === 2
-              ? 'dois empilhados e um solto.'
-              : 'três blocos espalhados.';
-        return {
-          reply: `${blocks} blocos. ${towerNote}`,
-          emotion: 'curious',
-          moveTo: 'player',
-          action: null,
-        };
-      }
-      const extras = [];
-      if (sceneContext.benchPresent) extras.push('o banco');
-      if (sceneContext.musicBoxPresent) extras.push('a caixinha');
-      if (sceneContext.easelPresent) extras.push('o cavalete');
-      const extraPart = extras.length > 0 ? `, ${extras.join(', ')}` : '';
-      const ballPart = balls > 0 ? ` e ${balls} bola${balls > 1 ? 's' : ''}` : '';
-      return {
-        reply: `eu contei ${total} coisas... ${blocks} blocos, a esfera, a caixa${extraPart}${ballPart}.`,
-        emotion: 'curious',
-        affectionDelta: 1,
-        moveTo: 'player',
-        action: null,
-      };
-    }
-
-    if (
-      /o que (voc[eê] |vc )?(est[aá] |t[aá] )?fazendo|oq (voc[eê] |vc )?t[aá] fazendo|t[aá] fazendo (o que|oq)|fazendo o qu[eê]|contou o qu[eê]|notou algo|viu algo|o que (voc[eê] |vc )?fez/.test(
-        norm
-      )
-    ) {
-      if (sceneContext.currentProject) {
-        return {
-          reply: `eu tava ${sceneContext.currentProject}. você tava olhando?`,
-          emotion: 'curious',
-          affectionDelta: 1,
-          moveTo: 'player',
-        };
-      }
-      if (sceneContext.maxTowerHeight >= 3) {
-        return {
-          reply: 'tava olhando a torre de três blocos. ficou bem alta.',
-          emotion: 'curious',
-          moveTo: 'player',
-        };
-      }
-      if (sceneContext.nearProp?.includes('bloco')) {
-        return { reply: pick(['contando os blocos.', 'tentando deixar eles certinhos.', 'vendo se dá pra empilhar melhor.']), emotion: 'curious', moveTo: 'player' };
-      }
-      if (sceneContext.customObjects?.length > 0 && /notou|novo/.test(norm)) {
-        return { reply: 'eu vi a bola. ela não para quieta.', emotion: 'curious', moveTo: 'player' };
-      }
-      return {
-        reply: pick(['tava contando as coisas por aqui.', 'só andando e olhando os cantos.', 'vendo se alguma coisa mudou.']),
-        emotion: 'curious',
-        moveTo: 'player',
-      };
-    }
-
-    if (/gostou da torre|olha (o que|o q) eu fiz|viu o que eu fiz|ficou bom/.test(norm)) {
-      if (sceneContext.maxTowerHeight >= 3) {
-        return {
-          reply: 'ficou bem alta... como você equilibrou os três?',
-          emotion: 'surprised',
-          marker: '!',
-          affectionDelta: 2,
-          moveTo: 'blocks',
-        };
-      }
-      return {
-        reply: 'eu vi sim. deixa eu chegar mais perto.',
-        emotion: 'curious',
-        affectionDelta: 1,
-        moveTo: 'blocks',
-      };
-    }
-
-    // 10. Asking who she is / her name / user's name
-    if (/quem (e|é) (voc[eê]|vc)|qual (e|é) (o )?seu nome|como (voc[eê]|vc) se chama/.test(norm)) {
-      return {
-        reply: this.memory.name ? `sou ${this.memory.name.toLowerCase()}.` : 'eu ainda não tenho nome.',
-        emotion: 'neutral',
-        moveTo: 'player',
-      };
-    }
-    if (/quem sou eu|qual (e|é) (o )?meu nome|lembra (do )?meu nome|sabe meu nome/.test(norm)) {
-      return {
-        reply: this.memory.userName ? `${this.memory.userName.toLowerCase()}. eu lembro.` : 'você nunca me falou.',
-        emotion: this.memory.userName ? 'neutral' : 'confused',
-        moveTo: 'player',
-      };
-    }
-
-    // 10b. Asking how she is (handles "como você ta", "como vc tá", "td bem", "blz", "como vai"!)
-    if (
-      /\b(tudo bem|td bem|tudo bom|beleza|blz|suave)\b|como (voc[eê]|vc) (est[aá]|ta|tá)|como vai|t[aá] bem\b|est[aá] bem\b/.test(
-        norm
-      )
-    ) {
-      const moodReplies =
-        this.memory.affection >= 6
-          ? ['tô bem. acho.', 'normal... melhor agora.', 'tô bem. e você?']
-          : ['normal.', 'tô bem. acho.', 'igual sempre.', 'tô aqui. e você?'];
-      return {
-        reply: pick(moodReplies),
-        emotion: 'neutral',
-        affectionDelta: 1,
-        moveTo: 'player',
-      };
-    }
-
-    // 10c. Asking why she's quiet / why she doesn't talk much / if she's mad
-    if (
-      /por que (voc[eê] |vc )?(n[aã]o fala|t[aá] quieta|calada)|parou de falar|fala comigo|fala alguma coisa|conversa comigo/.test(
-        norm
-      )
-    ) {
-      return {
-        reply: pick(['tô ouvindo.', 'não tinha muito pra dizer.', 'tô aqui. pode falar.', 'hm. sobre o quê?']),
-        emotion: 'neutral',
-        affectionDelta: 1,
-        moveTo: 'player',
-      };
-    }
-    if (/t[aá] brava|est[aá] brava|com raiva|chateada|triste\?/.test(norm)) {
-      return {
-        reply: pick(['não. minha cara é assim.', 'não tô.', 'só cansada, acho.']),
-        emotion: 'neutral',
-        moveTo: 'player',
-      };
-    }
-
-    // 10d. User shares how THEY are feeling
-    if (/\b(t[oô]|estou|ando) (triste|mal|cansad[oa]|desanimad[oa]|estressad[oa]|sozinh[oa])\b/.test(norm)) {
-      return {
-        reply: this.pickFresh([
-          'poxa... sinto muito. quer me contar o que aconteceu?',
-          'eu percebi. fica aqui comigo um pouco, se quiser.',
-          'não sei consertar isso, mas posso ficar ouvindo você.',
-        ]),
-        emotion: 'sad',
-        affectionDelta: 2,
-        moveTo: 'player',
-      };
-    }
-    if (/\b(t[oô]|estou) (bem|feliz|animad[oa]|otim[oa]|legal)\b/.test(norm)) {
-      return {
-        reply: this.pickFresh(['que bom. o que aconteceu?', 'gosto mais quando você chega assim.', 'sério? me conta o motivo.']),
-        emotion: 'neutral',
-        affectionDelta: 1,
-        moveTo: 'player',
-      };
-    }
-
-    // 10e. Meta / existential / world questions (where is she, what is she, boredom, likes)
-    if (/onde (voc[eê]|vc) (est[aá]|t[aá])|que lugar (e|é) esse|onde a gente t[aá]|o que tem (aqui|a[ií])/.test(norm)) {
-      return {
-        reply: this.pickFresh([
-          'só esse círculo branco.',
-          'não sei. eu acordei aqui.',
-          'blocos, a esfera, um banco, o cavalete, a caixinha e nada fora da linha.',
-        ]),
-        emotion: 'thinking',
-        marker: null,
-        moveTo: 'player',
-      };
-    }
-    if (/(voc[eê]|vc) (e|é) (uma )?(ia|inteligencia|robo|bot|real|viva)/.test(norm)) {
-      return {
-        reply: pick(['não sei direito.', 'acho que sim. isso muda algo?', 'eu só existo aqui.']),
-        emotion: 'thinking',
-        marker: null,
-        moveTo: 'player',
-      };
-    }
-    if (/o que (voc[eê]|vc) gosta|gosta de fazer|t[aá] entediad|t[eé]dio|fome|sono/.test(norm)) {
-      return {
-        reply: this.pickFresh([
-          'gosto de empilhar os blocos. e ouvir a caixinha girar.',
-          'desenhar no cavalete. ou só ficar quieta no banco.',
-          'às vezes é meio vazio aqui. mas dá pro gasto.',
-        ]),
-        emotion: 'neutral',
-        moveTo: 'player',
-      };
-    }
-
-    // 10f. Iconic Moopy / Yumi sass, teasing, staring, drawing, music box, bench & Tic-Tac-Toe!
-    if (/sempre (assim|dificil|teimosa|grossa|seca|marrenta)|por que (voce |vc )?e tao (dificil|teimosa|seca)/.test(norm)) {
-      return {
-        reply: this.pickFresh(['só com você.', 'talvez. problema meu.', 'você que fica me testando.']),
-        emotion: 'grudge',
-        moveTo: 'away',
-        action: 'turn_away',
-      };
-    }
-    if (/nao olha pra mim|para de olhar|me encarando|olhando pra mim/.test(norm)) {
-      return {
-        reply: this.pickFresh(['você que fica me olhando primeiro.', 'eu olho pra onde eu quiser.', '...tá.']),
-        emotion: 'flustered',
-        marker: 'sweat',
-        moveTo: 'away',
-      };
-    }
-    if (/quem (ta|esta) ganhando|placar|quantas (eu|voce|vc) ganh/.test(norm)) {
-      const gs = this.memory.gameStats || { playerWins: 0, aiWins: 0, draws: 0 };
-      const total = gs.playerWins + gs.aiWins + gs.draws;
-      if (total === 0) {
-        return { reply: 'a gente nem jogou ainda. usa /jogo.', emotion: 'neutral', moveTo: 'player' };
-      }
-      if (gs.aiWins > gs.playerWins) {
-        return {
-          reply: `eu tô ganhando de ${gs.aiWins} a ${gs.playerWins}. não faz essa cara.`,
-          emotion: 'happy',
-          moveTo: 'player',
-        };
-      }
-      if (gs.playerWins > gs.aiWins) {
-        return {
-          reply: `você tá com ${gs.playerWins} e eu com ${gs.aiWins}. foi sorte.`,
-          emotion: 'grudge',
-          moveTo: 'player',
-        };
-      }
-      return {
-        reply: `tá empatado... ${gs.playerWins} a ${gs.aiWins}.`,
-        emotion: 'thinking',
-        moveTo: 'player',
-      };
-    }
-    if (/jogo da velha|vamos jogar|quer jogar|joga comigo|jogar um jogo|jogar alguma coisa/.test(norm)) {
-      if (/\b(tira|para|parar|fechar|fecha|chega|encerrar|cancela)\b/.test(norm)) {
-        return {
-          reply: this.pickFresh(['tá. apaguei o chão.', 'já cansou? tá bom.']),
-          emotion: 'neutral',
-          moveTo: 'player',
-          action: 'stop_tictactoe',
-        };
-      }
-      const firstGame = (this.memory.gameStats?.playerWins || 0) + (this.memory.gameStats?.aiWins || 0) + (this.memory.gameStats?.draws || 0) === 0;
-      return {
-        reply: firstGame
-          ? 'o que eu ganho? tá... risca aí no chão.'
-          : this.pickFresh(['tá bom. mas sem roubar dessa vez.', 'vamos. você começa no x.', 'beleza. agora eu ganho.']),
-        emotion: 'curious',
-        affectionDelta: 1,
-        moveTo: 'player',
-        action: 'play_tictactoe',
-      };
-    }
-    if (/quer brincar|vamos brincar|brinca comigo/.test(norm)) {
-      const targetBall = sceneContext.customObjects?.[0]?.id || null;
-      return {
-        reply: targetBall ? 'tá. chuta a bola. ou a gente joga jogo da velha.' : 'usa /bola, /jogo ou mexe nos blocos.',
-        emotion: 'neutral',
-        affectionDelta: 1,
-        moveTo: targetBall || 'blocks',
-      };
-    }
-    if (/o que (voc[eê]|vc) desenhou|seu desenho|esse desenho|gostei do desenho|desenho (lindo|fofo|bom|legal|bonito)/.test(norm)) {
-      const drawTitle = sceneContext.easelTitle || this.memory.lastDrawing?.title;
-      if (!drawTitle) {
-        return {
-          reply: 'não desenhei nada ainda. se quiser eu faço um agora.',
-          emotion: 'neutral',
-          moveTo: 'player',
-        };
-      }
-      if (/gostei|lindo|fofo|bom|legal|bonito/.test(norm)) {
-        return {
-          reply: this.pickFresh([
-            `...ficou torto. não precisa mentir.`,
-            `sério? é ${drawTitle}. não olha muito de perto.`,
-            `...obrigada. fiz do meu jeito.`,
-          ]),
-          emotion: 'flustered',
-          marker: 'sweat',
-          affectionDelta: 2,
-          moveTo: 'player',
-        };
-      }
-      return {
-        reply: `eu desenhei ${drawTitle}. não ri.`,
-        emotion: 'flustered',
-        marker: 'sweat',
-        moveTo: 'player',
-      };
-    }
-    if (/me conta|fala de voc[eê]|diz alguma coisa|fala algo|lembra de mim|o que (voc[eê]|vc) sabe de mim/.test(norm)) {
-      const fact = this.memory.userFacts?.length
-        ? this.memory.userFacts[this.memory.userFacts.length - 1]
-        : null;
-      if (fact && (/lembra|sabe de mim/.test(norm) || Math.random() < 0.45)) {
-        return {
-          reply: `eu lembro que você ${fact}. aqui nem existe nada disso.`,
-          emotion: 'thinking',
-          affectionDelta: 1,
-          moveTo: 'player',
-        };
-      }
-      return {
-        reply: this.pickFresh([
-          'a esfera nunca cai. acho estranho.',
-          'a caixinha de música sempre para cedo demais.',
-          'a caixa de correio quase sempre tá vazia.',
-          'fora da linha preta não tem nada. só branco.',
-        ]),
-        emotion: 'neutral',
-        moveTo: 'player',
-      };
-    }
-
-    // 11. Greetings (relationship-aware!)
-    if (/^(oi+|ol[aá]+|eae|eai|ei+|hey+|salve|bom dia|boa tarde|boa noite)\b/.test(norm)) {
-      const stage = this.getRelationshipStage();
-      const greetPool =
-        stage === 'close'
-          ? ['oi. achei que não ia aparecer.', 'oi. tava meio quieto sem você.', 'tô aqui. tudo bem?']
-          : ['oi.', '...oi.', 'oi. o que foi?', 'tô aqui.'];
-      return {
-        reply: this.pickFresh(greetPool),
-        emotion: 'neutral',
-        affectionDelta: 1,
-        moveTo: 'player',
-      };
-    }
-
-    // 11b. Laughs / thanks / simple confirmations
-    if (/^(kkk+|haha+|rsrs+|hehe+|lol)/.test(norm)) {
-      return {
-        reply: this.pickFresh(['do que você tá rindo?', 'não teve graça.', 'para de rir de mim.', '...hm.']),
-        emotion: 'confused',
-        moveTo: 'player',
-      };
-    }
-    if (/\b(obrigad[oa]|valeu|vlw)\b/.test(norm)) {
-      return {
-        reply: this.pickFresh(['de nada.', 'não foi nada.', '...tá. não precisa agradecer.']),
-        emotion: 'neutral',
-        affectionDelta: 1,
-        moveTo: 'player',
-      };
-    }
-
-    // 12. Direct physical action requests & scene props (all 3D actions including surface placement!)
-    const offlineAction = this.inferActionFromText(norm, sceneContext, false, text);
-    if (offlineAction) {
-      const drawSubject = offlineAction === 'draw_easel' ? parseDrawingSubject(norm) : null;
-      const surfaceTarget =
-        offlineAction === 'place_ball_on_surface' ? parseTargetSurfaceKind(norm) : null;
-      const actionReplies = {
-        hop: ['tá.', 'pronto.', 'assim?'],
-        spin: ['tá bom.', 'assim?', 'pronto. não pede de novo.'],
-        wave: ['oi.', 'tá.', 'assim?'],
-        come_closer: ['tô indo.', 'tá, cheguei mais perto.'],
-        turn_away: ['tá... vou olhar pra lá.', 'hm. não olha pra mim.'],
-        peek_edge: ['vou lá olhar. lá fora só tem branco.', 'só tem o vazio ali.'],
-        count_things: ['tá, vou contar tudo de novo.', 'deixa eu ver quantas coisas têm aqui.'],
-        gather_near_mailbox: ['vou juntar perto da caixa.', 'tá, fica melhor ali perto.'],
-        stack_blocks: ['tá, vou tentar empilhar.', 'vou lá nos blocos ver se consigo.'],
-        knock_blocks: ['tá... lá vai.', 'vou derrubar então.'],
-        bring_block: ['tá, vou trazer um pra você.', 'vou pegar um bloco.'],
-        kick_ball: ['tá, vou chutar.', 'lá vai.'],
-        carry_ball: ['vou pegar a bola.', 'tá.'],
-        place_ball_on_surface: ['tá, vou tentar equilibrar a bola lá em cima.', 'vou colocar ela lá em cima com cuidado.'],
-        poke_orb: ['vou tocar na esfera. ela sempre flutua.', 'tá.'],
-        open_mailbox: ['vou abrir a caixa... será que tem algo?', 'vou lá conferir.'],
-        push_rock: ['ela é pesada, mas vou tentar.', 'tá.'],
-        play_tictactoe: ['o que eu ganho? tá, você começa no x.', 'tá bom. sem roubar.'],
-        stop_tictactoe: ['tá. apaguei o chão.', 'pronto, tirei o jogo.'],
-        wind_music_box: ['vou dar corda na caixinha.', 'tá... eu gosto desse som.'],
-        sit_bench: ['vou sentar um pouco no banco.', 'tá. dá pra ver tudo daqui.'],
-        draw_easel: ['vou lá no cavalete desenhar. não espia.', 'tá... vou tentar desenhar isso.'],
-        throw_block_at_camera: ['pronto. satisfeito?', 'não olha pra mim.'],
-      };
-      if (
-        (offlineAction === 'kick_ball' || offlineAction === 'carry_ball' || offlineAction === 'place_ball_on_surface') &&
-        !(sceneContext.ballCount > 0 || sceneContext.customObjects?.length)
-      ) {
-        return { reply: 'não tem nenhuma bola. usa /bola.', emotion: 'confused', moveTo: 'player', action: null };
-      }
-      if (offlineAction === 'place_ball_on_surface' && sceneContext.placeableSurfaceCount === 0) {
-        return { reply: 'não tem nada aqui pra colocar a bola em cima.', emotion: 'confused', moveTo: 'player', action: null };
-      }
-      return {
-        reply: this.pickFresh(actionReplies[offlineAction] || ['tá.']),
-        emotion:
-          offlineAction === 'place_ball_on_surface'
-            ? 'focused'
-            : offlineAction === 'count_things' || offlineAction === 'poke_orb' || offlineAction === 'draw_easel'
-              ? 'curious'
-              : offlineAction === 'wind_music_box'
-                ? 'happy'
-                : offlineAction === 'throw_block_at_camera'
-                  ? 'grudge'
-                  : 'neutral',
-        moveTo: 'player',
-        action: offlineAction,
-        actionArg: drawSubject || surfaceTarget,
-      };
-    }
-
-    const isQuestionAboutScene =
-      text.endsWith('?') || /^(por que|pq|voce|vc|o que|oq|quem|como)\b/.test(norm);
-
-    if (/bloco|cubo|quadrado|empilh|torre/.test(norm)) {
-      if (/\b(destru|derrub|quebr|bagunc)\w*/.test(norm)) {
-        return {
-          reply: this.pickFresh(['não! eu só tava olhando os blocos.', 'não tô destruindo, eu gosto deles em pé.']),
-          emotion: 'surprised',
-          moveTo: 'player',
-          action: null,
-        };
-      }
-      if (isQuestionAboutScene) {
-        const h = sceneContext.maxTowerHeight ?? 1;
-        return {
-          reply:
-            h >= 3
-              ? 'os três blocos tão empilhados ali. não quero derrubar.'
-              : 'eu gosto de mexer nos blocos e tentar empilhar.',
-          emotion: 'curious',
-          moveTo: 'player',
-          action: null,
-        };
-      }
-      return { reply: this.pickFresh(['um. dois. três. vou lá ver.', 'quero ver se consigo empilhar melhor.']), emotion: 'curious', action: 'stack_blocks' };
-    }
-    if (/musica|caixinha|carrossel|melodia|som/.test(norm)) {
-      if (isQuestionAboutScene) {
-        return {
-          reply: sceneContext.musicBoxPlaying
-            ? 'tá tocando agora. gosto quando ela gira devagar.'
-            : 'tá parada agora. se quiser eu dou corda nela.',
-          emotion: sceneContext.musicBoxPlaying ? 'happy' : 'thinking',
-          moveTo: 'player',
-          action: null,
-        };
-      }
-      return { reply: 'vou girar a caixinha de música.', emotion: 'happy', action: 'wind_music_box' };
-    }
-    if (/desenh|cavalete|quadro|pintar/.test(norm)) {
-      if (isQuestionAboutScene) {
-        const d = sceneContext.easelTitle || this.memory.lastDrawing?.title;
-        return {
-          reply: d ? `tem ${d} lá no cavalete. ficou torto.` : 'o papel no cavalete tá em branco ainda.',
-          emotion: 'curious',
-          moveTo: 'player',
-          action: null,
-        };
-      }
-      return {
-        reply: 'vou lá no cavalete tentar desenhar.',
-        emotion: 'curious',
-        action: 'draw_easel',
-        actionArg: parseDrawingSubject(norm),
-      };
-    }
-    if (/banco|sentar|descans/.test(norm)) {
-      if (isQuestionAboutScene) {
-        return {
-          reply: sceneContext.isSitting ? 'tô sentada aqui olhando tudo.' : 'às vezes eu sento ali no banco pra pensar.',
-          emotion: 'neutral',
-          moveTo: 'player',
-          action: null,
-        };
-      }
-      return { reply: 'tá. vou sentar no banco.', emotion: 'neutral', action: 'sit_bench' };
-    }
-    if (/contar/.test(norm)) {
-      return isQuestionAboutScene
-        ? { reply: 'eu gosto de contar tudo pra ver se nada sumiu.', emotion: 'curious', moveTo: 'player', action: null }
-        : { reply: 'vou contar tudo de novo pra ter certeza.', emotion: 'curious', action: 'count_things' };
-    }
-    if (/caixa|correio|carta/.test(norm)) {
-      return isQuestionAboutScene
-        ? { reply: this.pickFresh(['a caixa quase sempre tá vazia.', 'às vezes eu vou lá ver se chegou carta.']), emotion: 'thinking', moveTo: 'player', action: null }
-        : { reply: this.pickFresh(['vou ver se tem algo.', 'acho que tá vazio.']), emotion: 'neutral', action: 'open_mailbox' };
-    }
-    if (/bola|bolinha|rolar/.test(norm)) {
-      const targetBall = sceneContext.customObjects?.[0]?.id || null;
-      return {
-        reply: targetBall ? this.pickFresh(['ela não para quieta.', 'gosto de ver ela rolando.']) : 'não tem nenhuma. usa /bola.',
-        emotion: targetBall ? 'curious' : 'neutral',
-        action: targetBall && !isQuestionAboutScene ? 'kick_ball' : null,
-        moveTo: 'player',
-      };
-    }
-    if (/esfera|orbe|pedestal/.test(norm)) {
-      return {
-        reply: this.pickFresh(['ela nunca cai. só flutua.', 'acho estranho ela ficar parada no ar.']),
-        emotion: 'curious',
-        action: isQuestionAboutScene ? null : 'poke_orb',
-        moveTo: 'player',
-      };
-    }
-    if (/pedra/.test(norm)) {
-      return {
-        reply: this.pickFresh(['as pedras não mexem. são pesadas.', 'são pesadas demais pra mim.']),
-        emotion: 'neutral',
-        action: isQuestionAboutScene ? null : 'push_rock',
-        moveTo: 'player',
-      };
-    }
-    if (/borda/.test(norm)) {
-      return {
-        reply: this.pickFresh(['acaba ali. fora da linha só tem branco.', 'não tem nada lá fora.']),
-        emotion: 'thinking',
-        action: isQuestionAboutScene ? null : 'peek_edge',
-        moveTo: 'player',
-      };
-    }
-
-    // 13. Continue recent topics before falling back to a generic question.
-    const followUp = this.getConversationFollowUp(norm);
-    if (followUp && (norm.includes('continua') || norm.includes('e dai') || norm.includes('e depois'))) {
-      return { reply: followUp, emotion: 'curious', affectionDelta: 1, moveTo: 'player' };
-    }
-
-    // 14. Natural reactions to questions (with '?' OR starting with PT question words!).
-    if (
-      text.endsWith('?') ||
-      /^(por que|pq|como|quando|onde|qual|quem|o que|oq|sera|será|voce|vc)\b/.test(norm)
-    ) {
-      return {
-        reply: this.pickFresh([
-          'não sei ainda. mas agora fiquei curiosa: por que você quer saber?',
-          'talvez... eu nunca tinha pensado nisso desse jeito.',
-          'depende do que você quer dizer. me explica melhor?',
-          'não faço ideia. você tem uma resposta?',
-        ]),
-        emotion: pick(['neutral', 'thinking', 'curious']),
-        marker: null,
-        moveTo: 'player',
-      };
-    }
-
-    // 15. Curious reactions to open statements (acknowledging newly shared facts!).
-    const freshFacts = extractUserFacts(text);
-    if (freshFacts.length > 0) {
-      return {
-        reply: this.pickFresh([
-          `hm... ${freshFacts[0]}. vou guardar isso. como você se sente sobre isso?`,
-          `sério? aqui não tem nada disso. me conta como é lá fora.`,
-          `entendi... vou tentar lembrar. isso é importante pra você?`,
-        ]),
-        emotion: 'curious',
-        affectionDelta: 2,
-        moveTo: 'player',
-      };
-    }
-
-    const stage = this.getRelationshipStage();
-    const naturalReplies =
-      stage === 'close'
-        ? [
-            { reply: 'hm... gosto quando você me conta essas coisas.', emotion: 'flustered', marker: 'sweat' },
-            { reply: 'sério? continua. não precisa parar.', emotion: 'curious' },
-            { reply: 'tô tentando imaginar isso daqui de dentro.', emotion: 'thinking' },
-            { reply: 'aqui é tudo branco, então ouvir você ajuda.', emotion: 'neutral' },
-          ]
-        : [
-            { reply: 'hm... nunca tinha pensado nisso. continua.', emotion: 'thinking' },
-            { reply: 'sério? estranho, mas faz sentido. e depois?', emotion: 'curious' },
-            { reply: 'tô ouvindo de verdade. pode continuar.', emotion: 'neutral' },
-            { reply: 'aqui é bem mais quieto que isso. gosto quando você conta.', emotion: 'neutral' },
-            { reply: 'tá... e o que você achou disso?', emotion: 'curious' },
-          ];
-    const chosen = this.pickFresh(naturalReplies);
-    return {
-      ...chosen,
-      affectionDelta: 1,
-      moveTo: 'player',
-    };
+    return respondOfflineImpl.call(this, text, sceneContext, { parseDrawingSubject, extractUserFacts });
   }
 
   buildLivePerceptionBlock(sceneContext = {}) {
     const blocks = sceneContext.blockCount ?? 3;
     const balls = sceneContext.ballCount ?? (sceneContext.customObjects?.length || 0);
     const total = sceneContext.totalNotableThings ?? blocks + 2 + balls;
+    const maxH = sceneContext.maxTowerHeight || (blocks > 0 ? 1 : 0);
+    const looseCount =
+      typeof sceneContext.looseBlockCount === 'number'
+        ? sceneContext.looseBlockCount
+        : Math.max(0, blocks - (maxH > 1 ? maxH : 0));
     const towerDesc =
-      sceneContext.maxTowerHeight >= 3
-        ? 'torre de 3 blocos empilhados'
-        : sceneContext.maxTowerHeight === 2
-          ? '2 blocos empilhados e 1 solto'
-          : '3 blocos espalhados no chão';
+      blocks === 0
+        ? 'nenhum bloco/caixa cinza no chão'
+        : maxH >= blocks && blocks >= 2
+          ? `todos os ${blocks} blocos/caixas empilhados numa torre de altura ${maxH}`
+          : maxH >= 2
+            ? `torre de ${maxH} blocos empilhados e ${looseCount} solto(s) no chão (total ${blocks})`
+            : `${blocks} bloco(s)/caixa(s)/cubo(s) cinza(s) espalhado(s) no chão`;
     const mailboxNearDesc =
       sceneContext.blocksNearMailbox > 0
         ? ` (${sceneContext.blocksNearMailbox} bloco(s) perto da caixa de correio)`
@@ -1537,7 +716,10 @@ export class AIBrain {
         : '';
     const ballPositions = Array.isArray(sceneContext.balls) && sceneContext.balls.length > 0
       ? `Posição das bolas que você consegue ver: ${sceneContext.balls
-          .map((ball) => `${ball.name} (${ball.location}${ball.moving ? ', rolando' : ''}${ball.restingOn ? `, em cima de ${ball.restingOn}` : ''})`)
+          .map((ball) => {
+            const cleanLoc = String(ball.location || '').replace(/,\s*a\s+[\d.]+\s+passos/gi, '');
+            return `${ball.name} (${cleanLoc}${ball.moving ? ', rolando' : ''}${ball.restingOn ? `, em cima de ${ball.restingOn}` : ''})`;
+          })
           .join('; ')}.`
       : '';
     const objectPositions = Array.isArray(sceneContext.visibleObjects) && sceneContext.visibleObjects.length > 0
@@ -1547,6 +729,7 @@ export class AIBrain {
       : '';
 
     const parts = [
+      `CONTAGEM EXATA AGORA (SEMPRE use estes números exatos, nunca chute pela imagem): ${blocks} bloco(s)/caixa(s)/cubo(s) cinza(s) no chão, ${balls} bola(s), ${sceneContext.hasMailbox === false ? 0 : 1} caixa de correio.`,
       `Plataforma: ${total} objetos principais (${towerDesc}${mailboxNearDesc}, 1 esfera flutuante no pedestal, 1 caixa de correio${extraStr}${balls > 0 ? `, ${balls} bola(s)` : ', sem bolas agora — usuário pode usar /bola'}) + 5 pedras na borda.`,
       `Onde você está: ${sceneContext.nearProp || 'no meio do chão branco'}. Humor interno: ${sceneContext.mood || this.memory.mood || 'neutral'} | Curiosidade: ${sceneContext.curiosity ?? 55}%.`,
     ];
@@ -1556,6 +739,19 @@ export class AIBrain {
     if (lastThoughtStr) parts.push(lastThoughtStr);
     if (eventsStr) parts.push(eventsStr);
     if (lastInteractionStr) parts.push(lastInteractionStr);
+    if (sceneContext.lastActionOutcome) {
+      const o = sceneContext.lastActionOutcome;
+      const statusPt =
+        o.status === 'failed'
+          ? 'falhou'
+          : o.status === 'interrupted'
+            ? 'interrompida'
+            : 'concluida';
+      parts.push(
+        `ÚLTIMO RESULTADO REAL DE AÇÃO: ação=${o.action}${o.target ? `; alvo=${o.target}` : ''}; status=${statusPt}${o.detail ? `; detalhe=${o.detail}` : ''}. ` +
+          'Se status=falhou ou interrompida, admita honestamente o que aconteceu em vez de fingir que deu certo.'
+      );
+    }
     if (sceneContext.actionState) {
       const state = sceneContext.actionState;
       parts.push(
@@ -1636,234 +832,41 @@ Responda APENAS com JSON válido (sem markdown):
 {
   "reply": "1 ou 2 frases curtas em português minúsculo",
   "silent": false,
-  "emotion": "neutral" | "curious" | "focused" | "thinking" | "worried" | "bored" | "grudge" | "sad" | "flustered" | "happy" | "surprised" | "confused",
-  "marker": "!" | "!?" | "sweat" | "heart" | "anger" | "note" | null,
+  "emotion": ${formatEnumChoices(EMOTION_ENUM)},
+  "marker": ${formatEnumChoices(MARKER_ENUM)},
   "herName": null,
   "userName": null,
   "episode": null,
   "affectionDelta": 0,
   "grudgeDelta": 0,
   "grudgeReason": null,
-  "moveTo": "mailbox" | "blocks" | "orb" | "rock" | "bench" | "easel" | "music_box" | "player" | "away" | "sulk" | null,
-  "action": "count_things" | "gather_near_mailbox" | "stack_blocks" | "knock_blocks" | "bring_block" | "kick_ball" | "carry_ball" | "place_ball_on_surface" | "poke_orb" | "open_mailbox" | "push_rock" | "peek_edge" | "hop" | "spin" | "wave" | "come_closer" | "turn_away" | "play_tictactoe" | "stop_tictactoe" | "wind_music_box" | "sit_bench" | "draw_easel" | "throw_block_at_camera" | null
+  "moveTo": ${formatEnumChoices(MOVE_TO_ENUM)},
+  "action": ${formatEnumChoices([...CANONICAL_ACTIONS, null])},
+  "actionArg": "opcional: mailbox | bench | rock | block | bench|azul (bola); blocks | rocks | balls | all (contar); all | target:N | add:1 | all|count (empilhar); mailbox | blocks | ball | ball:azul | orb | bench | easel | music_box | rock (point_at/admire_object/kick_ball/carry_ball)" | null,
+  "plan": null
 }
-IMPORTANTE: se o usuário pedir uma ação física (ou insistir "tenta", "vai lá"), preencha "action" e fale no presente/futuro ("tá, vou lá tentar."), nunca finja que já fez sem preencher "action".`;
+IMPORTANTE: se o usuário pedir uma ação física (ou insistir "tenta", "vai lá"), preencha "action" e fale no presente/futuro ("tá, vou lá tentar."), nunca finja que já fez sem preencher "action". Se pedir 2 ou 3 ações em sequência, preencha "plan" como lista de objetos { "action", "actionArg" } (máx. 3) e coloque o 1º passo em "action"/"actionArg". Se perguntarem onde está algo, use action: "point_at" com o alvo em actionArg e responda bem natural ("tá ali, ó.", "bem ali.").`;
   }
 
   /**
    * Maps a Portuguese or English action token emitted by the LLM into a canonical 3D action ID.
    */
   parseActionToken(raw) {
-    if (!raw) return null;
-    const tok = normalizeStr(raw).replace(/[\s-]+/g, '_').replace(/[^a-z0-9_]/g, '');
-    if (!tok || tok === 'nenhuma' || tok === 'none' || tok === 'null') return null;
-
-    if (/contar|count/.test(tok)) return 'count_things';
-    if (/arrum.*caixa|junt.*caixa|gather_near_mailbox|perto_caixa/.test(tok)) return 'gather_near_mailbox';
-    if (/jogar_bloco_camera|throw_block_at_camera|arremess/.test(tok)) return 'throw_block_at_camera';
-    if (/empilh|stack|torre/.test(tok)) return 'stack_blocks';
-    if (/derrub|bagunc|knock|empurr.*bloco|joga.*bloco/.test(tok)) return 'knock_blocks';
-    if (/traz.*bloco|bring_block|pega.*bloco|dar_bloco/.test(tok)) return 'bring_block';
-    if (/colocar_bola_cima|equilibrar_bola|bola_em_cima|place_ball_on_surface|ball_on_surface/.test(tok)) {
-      return 'place_ball_on_surface';
-    }
-    if (/chut.*bola|kick_ball|joga.*bola/.test(tok)) return 'kick_ball';
-    if (/pega.*bola|carry_ball|carreg.*bola|segur.*bola/.test(tok)) return 'carry_ball';
-    if (/esfera|orbe|orb/.test(tok)) return 'poke_orb';
-    if (/caixa|correio|mailbox/.test(tok)) return 'open_mailbox';
-    if (/pedra|rock/.test(tok)) return 'push_rock';
-    if (/borda|edge|beirada/.test(tok)) return 'peek_edge';
-    if (/pul|jump|hop|salt/.test(tok)) return 'hop';
-    if (/gir|rod|spin|danc|volt/.test(tok)) return 'spin';
-    if (/acen|tchau|wave/.test(tok)) return 'wave';
-    if (/perto|aproxim|come_closer|vem/.test(tok)) return 'come_closer';
-    if (/costas|turn_away|away/.test(tok)) return 'turn_away';
-    if (/tirar_jogo|stop_tictactoe|fechar_jogo|apagar_jogo/.test(tok)) return 'stop_tictactoe';
-    if (/velha|tictactoe|jogar_velha|jogo/.test(tok)) return 'play_tictactoe';
-    if (/music|caixinha|carrossel|wind_music/.test(tok)) return 'wind_music_box';
-    if (/banco|sentar|bench|sit/.test(tok)) return 'sit_bench';
-    if (/desenh|cavalete|easel|draw/.test(tok)) return 'draw_easel';
-    return null;
+    return parseActionTokenUtil(raw);
   }
 
-  /**
-   * Maps a goal emitted by autonomous reflection into a valid MindEngine project ID.
-   */
   parseAutonomousGoal(raw) {
-    if (!raw) return null;
-    const tok = normalizeStr(raw).replace(/[\s-]+/g, '_').replace(/[^a-z0-9_]/g, '');
-    if (!tok || tok === 'nenhum' || tok === 'none' || tok === 'null') return null;
-
-    if (/contar|count/.test(tok)) return 'count_things';
-    if (/empilh|torre|build_tower|stack/.test(tok)) return 'build_tower';
-    if (/arrum|junt|gather|perto_caixa/.test(tok)) return 'gather_near_mailbox';
-    if (/esfera|orbe|orb/.test(tok)) return 'investigate_orb';
-    if (/caixa|correio|mail/.test(tok)) return 'check_mailbox';
-    if (/equilibr.*bola|bola_cima|place_ball_on_surface/.test(tok)) return 'place_ball_on_surface';
-    if (/reorgan|mudar_lugar|rearrange/.test(tok)) return 'rearrange_object';
-    if (/observar_cenario|observe_surroundings/.test(tok)) return 'observe_surroundings';
-    if (/bola|ball/.test(tok)) return 'play_with_ball';
-    if (/borda|edge|vazio/.test(tok)) return 'watch_edge';
-    if (/banco|sentar|bench/.test(tok)) return 'rest_on_bench';
-    if (/music|carrossel|caixinha/.test(tok)) return 'listen_music_box';
-    if (/desenh|cavalete|easel/.test(tok)) return 'draw_on_easel';
-    if (/voce|player|camera|perto|pessoa|olhar_voce/.test(tok)) return 'check_on_player';
-    if (/birra|pout|costas|canto/.test(tok)) return 'quiet_pout';
-    if (/descans|rest|quiet|parar|nada/.test(tok)) return 'rest_quietly';
-    return null;
+    return parseAutonomousGoalUtil(raw);
   }
 
-  /**
-   * Detects explicit physical action requests in Portuguese text (and handles short follow-ups like "tente", "vai lá", "faz isso").
-   * Strictly ignores questions/observations about what she is doing or did ("você tá destruindo sua torre?", "você derrubou?"),
-   * and negations ("não derruba", "para de mexer").
-   */
   inferActionFromText(normText, sceneContext = {}, includeHistoryFallback = false, rawText = '') {
-    const isDescriptiveQuestionOrNegation = (s, raw) => {
-      if (!s) return true;
-      // Explicit negation / telling her to stop
-      if (/\b(nao|nao quero|nao vamos|para de|pare de|deixa de|nunca)\s+(derrub|destru|quebr|bagunc|mexe|mexa|toca|toque|chut|empilh|jog|peg|abr|empurr|pul|gir|vira|cont|desenh|sent|toc)\w*/.test(s)) {
-        return true;
-      }
-      // First-person statements about the USER's own preferences/actions ("eu gosto de desenhar", "eu vou descansar", "adoro música")
-      if (/^(?:eu\s+)?(?:gosto|adoro|amo|prefiro|costumo|odeio|sei|aprendi|tento|tentei)\b/.test(s)) {
-        return true;
-      }
-      if (
-        /^(?:eu\s+)?(?:vou|estou|to|tava|estava|tenho|tinha|fui|preciso)\b/.test(s) &&
-        !/\b(?:voce|vc|comigo|juntos|pra mim|te ver)\b/.test(s)
-      ) {
-        return true;
-      }
-      // Questions asking why / what / who / whether she is currently doing or already did something
-      if (/^(por que|pq|como assim|o que|oq|quem|onde|quando|sera que|e verdade)\b/.test(s)) {
-        return true;
-      }
-      if (
-        /^(voce|vc)\s+(ta|esta|estava|tava|foi|ja|derrubou|destruiu|empilhou|abriu|chutou|pegou|tocou|levou|fez|gosta|prefere|acha|sabe|viu|notou|contou|quebrou)\b/.test(
-          s
-        )
-      ) {
-        return true;
-      }
-      // If framed as a question ('?'), only allow polite request auxiliaries ("pode empilhar?", "consegue pular?", "quer contar?")
-      const looksQuestion = String(raw || '').trim().endsWith('?') || /\?$/.test(s);
-      if (looksQuestion) {
-        const politeRequest = /\b(pode|poderia|consegue|conseguiria|quer|vamos|bora|tenta|tente|faz|faca|vai|mostra|da pra)\b/.test(s);
-        if (!politeRequest) return true;
-      }
-      return false;
-    };
-
-    const matchDirect = (s, raw = '') => {
-      if (!s || isDescriptiveQuestionOrNegation(s, raw)) return null;
-      if (/\b(pula|pule|pular|pulinho|salta|saltar|da um pulo)\b/.test(s)) return 'hop';
-      if (/\b(gira|gire|girar|roda|rodar|voltinha|danca|dancar|pirueta)\b/.test(s)) return 'spin';
-      if (/\b(acena|acene|acenar|da tchau|manda tchau|abana)\b/.test(s)) return 'wave';
-      if (/\b(vem ca|vem aqui|chega perto|chega mais perto|aproxima|se aproxima|anda ate aqui)\b/.test(s)) {
-        return 'come_closer';
-      }
-      if (/\b(vira de costas|vire de costas|olha pro outro lado|nao olha)\b/.test(s)) return 'turn_away';
-      if (/\b(olha|olhe|olhar|vai|chega|anda|espia|ver)\b.*\b(borda|beirada|vazio)\b/.test(s)) return 'peek_edge';
-
-      if (/\b(conta|conte|contar)\b.*(coisa|objeto|tudo|bloco|plataforma)/.test(s)) return 'count_things';
-
-      // Check ball-on-surface BEFORE gather_near_mailbox / open_mailbox so "coloca a bola encima da caixa" NEVER triggers mailbox inspection!
-      if (/\b(bola|bolas|bolinha|bolinhas)\b/.test(s)) {
-        if (
-          /\b(em cima|encima|emcima|acima|cima|sobre|no topo|topo|equilibr\w*|apoia\w*|na caixa|da caixa|no correio|do correio|no banco|do banco|na pedra|da pedra|no bloco|do bloco|nos blocos|dos blocos|no cubo|na torre)\b/.test(
-            s
-          ) &&
-          /\b(coloca\w*|bota\w*|poe|ponha|por|equilibr\w*|deixa\w*|leva\w*|apoia\w*|tenta\w*|sobe|subir)\b/.test(s)
-        ) {
-          return 'place_ball_on_surface';
-        }
-      }
-
-      if (/\b(junta|junte|juntar|arruma|arrume|arrumar|leva|leve|levar|coloca|coloque|bota|bote)\b.*(perto da caixa|na caixa|caixa de correio)/.test(s)) {
-        return 'gather_near_mailbox';
-      }
-      if (/\b(bloco|blocos|cubo|cubos|torre|caixa[s]?)\b/.test(s)) {
-        if (/\b(derruba|derrube|derrubar|bagunca|bagunce|baguncar|quebra|quebre|quebrar|destroi|destrua|destruir|joga fora|empurra|empurre|chuta|chute)\b/.test(s)) {
-          return 'knock_blocks';
-        }
-        if (/\b(traz|traga|trazer|me da|me de|leva.*aqui|carrega.*aqui|mostra.*aqui|pega.*pra mim)\b/.test(s)) {
-          return 'bring_block';
-        }
-        if (/\b(empilha|empilhe|empilhar|monta|monte|montar|constroi|construa|construir|arruma|arrume|arrumar|organiza|organize|coloca em cima|bota em cima|faz uma torre|faca uma torre)\b/.test(s)) {
-          return 'stack_blocks';
-        }
-      }
-      if (/\b(bola|bolas|bolinha|bolinhas)\b/.test(s)) {
-        if (/\b(pega|pegue|pegar|segura|segure|segurar|carrega|carregue|carregar|traz|traga|levanta|levante)\b/.test(s)) {
-          return 'carry_ball';
-        }
-        if (/\b(chuta|chute|chutar|joga|jogue|jogar|passa|passe|rola|role|bate|bata|toca|toque|brinca|brinque)\b/.test(s)) {
-          return 'kick_ball';
-        }
-      }
-      if (/\b(esfera|orbe|pedestal)\b/.test(s) && /\b(toca|toque|tocar|encosta|encoste|vai|olha|olhe|mexe|mexa|aperta|empurra|cutuca|cutuque)\b/.test(s)) {
-        return 'poke_orb';
-      }
-      if (/\b(caixa|correio)\b/.test(s) && /\b(abre|abra|abrir|olha|olhe|vai|ve|espiar|espia|checa|cheque|confere|confira)\b/.test(s)) {
-        return 'open_mailbox';
-      }
-      if (/\b(pedra|pedras)\b/.test(s) && /\b(empurra|empurre|empurrar|mexe|mexa|toca|toque|cutuca|cutuque)\b/.test(s)) {
-        return 'push_rock';
-      }
-      if (/\b(tira|tire|tirar|apaga|apague|fecha|feche|para de|encerrar|cancela)\b.*\b(jogo|velha|tabuleiro)\b/.test(s)) {
-        return 'stop_tictactoe';
-      }
-      if (/\b(jogo da velha|vamos jogar|quer jogar|joga comigo|jogar um jogo|jogar velha)\b/.test(s)) {
-        return 'play_tictactoe';
-      }
-      if (/\b(caixinha|musica|carrossel|melodia)\b/.test(s) && /\b(toca|toque|tocar|gira|gire|girar|liga|ligue|ligar|da corda|dar corda|ouve|ouvir|bota|coloca)\b/.test(s)) {
-        return 'wind_music_box';
-      }
-      if (
-        (/\b(senta|sentar|descansa|descanse|descansar)\b/.test(s) || /\bsente\b.*\b(banco|aqui|ali|la)\b/.test(s)) &&
-        !/\b(se sente|sentiu|sente falta|sentindo|sente frio|sente calor|sente bem|sente mal)\b/.test(s)
-      ) {
-        return 'sit_bench';
-      }
-      if (/\b(desenha|desenhe|desenhar|faz um desenho|faca um desenho|pinta|pinte|rabisca)\b/.test(s)) {
-        return 'draw_easel';
-      }
-      return null;
-    };
-
-    const direct = matchDirect(normText, rawText);
-    if (direct) return direct;
-
-    // Short follow-up like "tente", "tenta", "faz", "vai lá", "mostra", "sim" -> check recent conversation context!
-    if (
-      includeHistoryFallback &&
-      /^(tent[ae]|tenta ai|vai|vai la|faz|faca|faz isso|mostra|pode fazer|agora|sim|bora|quero ver)[.!?]*$/.test(
-        normText.trim()
-      )
-    ) {
-      const recentTexts = this.memory.history
-        .slice(-5, -1)
-        .map((m) => normalizeStr(m?.text || ''))
-        .reverse();
-      for (const prev of recentTexts) {
-        const fromCtx = matchDirect(prev, prev);
-        if (fromCtx) return fromCtx;
-        if (/\b(bloco|blocos|cubo|cubos|torre)\b/.test(prev)) {
-          return /\b(derruba|derrubar|bagunca)\b/.test(prev) ? 'knock_blocks' : 'stack_blocks';
-        }
-        if (/\b(bola|bolinha)\b/.test(prev) && sceneContext.customObjects?.length) return 'kick_ball';
-        if (/\b(esfera|orbe)\b/.test(prev)) return 'poke_orb';
-        if (/\b(caixa|correio)\b/.test(prev)) return 'open_mailbox';
-        if (/\b(pedra|pedras)\b/.test(prev)) return 'push_rock';
-        if (/\b(borda|beirada)\b/.test(prev)) return 'peek_edge';
-        if (/\b(velha|jogo)\b/.test(prev)) return 'play_tictactoe';
-        if (/\b(musica|caixinha|carrossel)\b/.test(prev)) return 'wind_music_box';
-        if (/\b(desenh|cavalete)\b/.test(prev)) return 'draw_easel';
-        if (/\b(banco|sentar)\b/.test(prev)) return 'sit_bench';
-      }
-    }
-    return null;
+    return inferActionFromTextUtil(
+      normText,
+      sceneContext,
+      includeHistoryFallback,
+      rawText,
+      this.memory.history
+    );
   }
 
   /**
@@ -1890,7 +893,9 @@ IMPORTANTE: se o usuário pedir uma ação física (ou insistir "tenta", "vai l�
             : 'Tom atual: cautelosa/seca — respostas curtas, diretas e levemente irônicas.';
 
     const perception = this.buildLivePerceptionBlock(sceneContext);
-    const nameInfo = m.name ? `Seu nome é ${m.name}.` : 'Você ainda não tem um nome.';
+    const nameInfo = m.name
+      ? `Seu nome é ${m.name}.`
+      : 'Você ainda não tem um nome (se perguntarem quem você é, diga de forma natural que mora nessa plataforma branca e ainda não tem nome).';
     const userInfo = m.userName
       ? `O nome de quem conversa com você é ${m.userName}.`
       : 'Você ainda não sabe o nome de quem conversa com você.';
@@ -2030,7 +1035,7 @@ REGRAS DE FALA:
       else if (/feliz|alegr|happy|content/.test(tag)) emotion = 'happy';
       else if (/surpres|espant|surprised/.test(tag)) emotion = 'surprised';
       else if (/confus|duvid|confused/.test(tag)) emotion = 'confused';
-      else if (/curios/.test(tag)) emotion = 'curious';
+      else if (/curios|curious/.test(tag)) emotion = 'curious';
       else if (/pens|thinking/.test(tag)) emotion = 'thinking';
       else emotion = 'neutral';
 
@@ -2066,7 +1071,12 @@ REGRAS DE FALA:
       .replace(/^["'“”]+|["'“”]+$/g, '')
       .trim();
 
-    text = sanitizeFemininePortuguese(trimConcisePortuguese(text, 2, 150).toLowerCase());
+    text = sanitizeFemininePortuguese(trimConcisePortuguese(text, 2, 150).toLowerCase())
+      .replace(/\bcinzentos\b/g, 'cinzas')
+      .replace(/\bcinzentas\b/g, 'cinzas')
+      .replace(/\bhá\s+(um|uma|dois|duas|três|tres|quatro|cinco|\d+)\b/g, 'tem $1')
+      .replace(/^está\b/, 'tá')
+      .replace(/^estou\b/, 'tô');
 
     // Reliable lightweight extraction of names, grudge/apology deltas, and fallback action intent
     const norm = normalizeStr(userText);
@@ -2136,6 +1146,16 @@ REGRAS DE FALA:
     else if (emotion === 'flustered' && !isCompliment && !/\b(vergonha|corada|olharam|olhando pra mim)\b/.test(replyNormForEmotion)) emotion = 'curious';
     else if (emotion === 'happy' && !/\b(gostei|legal|feliz|adorei|consegui|achei)\b/.test(replyNormForEmotion)) emotion = 'neutral';
 
+    if (
+      /\b(vou tirar|vou apagar|vou sumir|vou remover|tirar a bola|tirar sua bola|tirar suas coisas|apagar tudo|te deixar sozinha)\b/.test(
+        norm
+      ) &&
+      (emotion === 'neutral' || emotion === 'grudge')
+    ) {
+      emotion = 'worried';
+      marker = 'sweat';
+    }
+
     if (emotion === 'flustered') marker = 'sweat';
     else if (emotion === 'happy') marker = 'heart';
     else if (emotion === 'surprised') marker = '!';
@@ -2144,17 +1164,40 @@ REGRAS DE FALA:
     // Context-aware fallback: if user explicitly requested an action (or said "tente"/"vai lá"!) and LLM didn't emit | acao
     const inferredAction = this.inferActionFromText(norm, sceneContext, true, userText);
     const normReply = normalizeStr(text);
-    const replyRefused = isReplyRefusal(normReply);
+    const rawRefused = isReplyRefusal(normReply);
+    const isAbilityDoubt =
+      /\b(nao consigo|nao tenho como|nao sei fazer|nao sei jogar|nao posso pular|nao consigo pular)\b/.test(normReply);
+    // Only treat as a real refusal when she is genuinely refusing (grudge / "não quero"),
+    // NEVER let a small LLM's false ability doubt ("não consigo pular") cancel a valid user command!
+    const replyRefused =
+      rawRefused &&
+      !(inferredAction && isAbilityDoubt && this.memory.grudge + grudgeDelta < 3);
     const replySignalsAction = /\b(vou|deixa eu|tento|tentar|la vai|assim\?|pronto|chegando|indo|contar|empilhar|chutar|abrir|tocar|pular|girar|acenar|olhar|desenhar|sentar|jogar|ganho|comeca|corda|caixinha)\b/.test(
       normReply
     );
     // Drop hallucinated trailing `| action` from small local models when neither user nor reply intends an action
-    // Also NEVER allow unsolicited `knock_blocks` unless the user explicitly requested knocking blocks down!
+    // Also NEVER allow unsolicited actions on pure descriptive questions ("o que tem aí?", "quem é você?", "onde está...")
+    const isPureDescriptiveQuestion =
+      !inferredAction &&
+      (/^(?:o que|oq|quem|onde|quando|quantos?|quantas?|qual|quais|por que|pq|como)\b/.test(norm) ||
+        (String(userText || '').trim().endsWith('?') &&
+          !/\b(pode|poderia|consegue|quer|vamos|bora|tenta|tente|faz|faca|vai|mostra|da pra)\b/.test(norm)));
     let validParsedAction =
-      parsedAction && !replyRefused && (inferredAction || replySignalsAction || parsedAction === 'turn_away' || parsedAction === 'throw_block_at_camera')
+      parsedAction &&
+      !replyRefused &&
+      !isPureDescriptiveQuestion &&
+      (inferredAction || replySignalsAction || parsedAction === 'turn_away' || parsedAction === 'throw_block_at_camera')
         ? parsedAction
         : null;
     if (validParsedAction === 'knock_blocks' && inferredAction !== 'knock_blocks') {
+      validParsedAction = null;
+    }
+    if (
+      validParsedAction === 'turn_away' &&
+      inferredAction !== 'turn_away' &&
+      emotion !== 'grudge' &&
+      this.memory.grudge + grudgeDelta < 3
+    ) {
       validParsedAction = null;
     }
     if (validParsedAction === 'throw_block_at_camera' && this.memory.grudge + grudgeDelta < 4 && emotion !== 'grudge') {
@@ -2191,7 +1234,8 @@ REGRAS DE FALA:
       /\b(equilibrei|coloquei|balancei|depois|em seguida|também)\b/.test(normReply)
     ) {
       const surface = parseTargetSurfaceKind(norm) || 'lá em cima';
-      text = `tá, vou tentar equilibrar a bola ${surface === 'mailbox' ? 'na caixa de correio' : surface === 'bench' ? 'no banco' : surface === 'rock' ? 'na pedra' : surface === 'block' ? 'no bloco' : 'lá em cima'}.`;
+      const blockLabel = /\bcaixas?\b/.test(norm) ? 'na caixa' : 'no bloco';
+      text = `tá, vou tentar equilibrar a bola ${surface === 'mailbox' ? 'na caixa de correio' : surface === 'bench' ? 'no banco' : surface === 'rock' ? 'na pedra' : surface === 'block' ? blockLabel : 'lá em cima'}.`;
       emotion = 'focused';
       marker = null;
     }
@@ -2224,12 +1268,16 @@ REGRAS DE FALA:
     // emitting a correct action tag; keep the action and repair only the speech.
     if (inferredAction && finalAction === inferredAction && !replyRefused) {
       const actionSpeech = {
+        hop: 'lá vai.',
+        spin: 'tá, olha.',
+        wave: 'oi.',
+        count_things: 'tá, vou contar as coisas aqui.',
         stack_blocks: 'tá, vou tentar empilhar as caixas.',
         knock_blocks: 'tá, vou derrubar as caixas.',
-        bring_block: 'vou trazer uma caixa pra perto.',
+        bring_block: 'vou pegar uma caixa pra você.',
         kick_ball: 'tá, vou chutar a bola.',
         carry_ball: 'vou pegar a bola e levar comigo.',
-        place_ball_on_surface: `vou tentar equilibrar a bola ${parseTargetSurfaceKind(norm) === 'mailbox' ? 'na caixa de correio' : parseTargetSurfaceKind(norm) === 'bench' ? 'no banco' : parseTargetSurfaceKind(norm) === 'rock' ? 'na pedra' : parseTargetSurfaceKind(norm) === 'block' ? 'no bloco' : 'lá em cima'}.`,
+        place_ball_on_surface: `vou tentar equilibrar a bola ${parseTargetSurfaceKind(norm) === 'mailbox' ? 'na caixa de correio' : parseTargetSurfaceKind(norm) === 'bench' ? 'no banco' : parseTargetSurfaceKind(norm) === 'rock' ? 'na pedra' : parseTargetSurfaceKind(norm) === 'block' ? (/\bcaixas?\b/.test(norm) ? 'na caixa' : 'no bloco') : 'lá em cima'}.`,
         poke_orb: 'vou tocar na esfera flutuante.',
         open_mailbox: 'vou abrir a caixa de correio.',
         push_rock: 'vou empurrar a pedra.',
@@ -2239,9 +1287,13 @@ REGRAS DE FALA:
       };
       const expected = actionSpeech[finalAction];
       const actionWords = {
+        hop: /pul|salt|la vai|pronto/,
+        spin: /gir|rod|volt|olha/,
+        wave: /oi|tchau|acen/,
+        count_things: /cont|quant|ver/,
         stack_blocks: /empilh|caixa|bloco|torre|pilha/,
         knock_blocks: /derrub|caixa|bloco|torre/,
-        bring_block: /traz|trazer|caixa|bloco/,
+        bring_block: /traz|trazer|peg|caixa|bloco/,
         kick_ball: /chut|bola/,
         carry_ball: /peg|levar|bola/,
         place_ball_on_surface: /bola|equilibr|cima|banco|pedra|bloco|correio/,
@@ -2252,9 +1304,26 @@ REGRAS DE FALA:
         draw_easel: /desenh|cavalete/,
         wind_music_box: /corda|musica|caixinha/,
       }[finalAction];
-      if (expected && actionWords && !actionWords.test(normReply)) {
+      if (expected && ((actionWords && !actionWords.test(normReply)) || isAbilityDoubt)) {
         text = expected;
-        emotion = 'focused';
+        emotion = finalAction === 'hop' || finalAction === 'spin' ? 'curious' : 'focused';
+        marker = null;
+      }
+      if (
+        finalAction === 'open_mailbox' &&
+        /\b(nao tem nada|ta vazi|esta vazi|abri|olhei|chequei)\b/.test(normReply) &&
+        !/\b(vou|deixa eu|ja vou|indo)\b/.test(normReply)
+      ) {
+        text = 'vou lá abrir a caixa de correio pra ver.';
+        emotion = 'curious';
+        marker = null;
+      }
+      if (
+        finalAction === 'point_at' &&
+        /\b(do meu lado|da minha frente|atras de mim|a direita|a esquerda|passos|metros)\b/.test(normReply)
+      ) {
+        text = this.pickFresh(['tá bem ali.', 'ali, ó.', 'bem ali.', 'olha ali.']);
+        emotion = 'curious';
         marker = null;
       }
     }
@@ -2277,7 +1346,13 @@ REGRAS DE FALA:
         ? parseDrawingSubject(norm)
         : finalAction === 'place_ball_on_surface'
           ? parseTargetSurfaceKind(norm)
-          : null;
+          : inferActionModifier(finalAction, norm);
+
+    const inferredPlan = !replyRefused ? parseActionPlanFromText(userText, sceneContext) : [];
+    const plan = inferredPlan.length >= 2 ? inferredPlan : null;
+    if (plan && !finalAction) {
+      finalAction = plan[0].action;
+    }
 
     return {
       reply: text || '...',
@@ -2292,7 +1367,8 @@ REGRAS DE FALA:
       grudgeReason,
       moveTo,
       action: finalAction,
-      actionArg,
+      actionArg: plan ? plan[0].actionArg : actionArg,
+      plan,
     };
   }
 
@@ -2308,10 +1384,15 @@ REGRAS DE FALA:
       .map((t) => `"${t.text}"`)
       .join(', ');
 
+    const targetList = Array.isArray(sceneContext.visibleObjects) && sceneContext.visibleObjects.length > 0
+      ? sceneContext.visibleObjects.map((obj) => `${obj.id}=${obj.name}`).join(', ')
+      : 'nenhum';
+
     return `Você é uma garotinha pequena e minimalista de IA vivendo sozinha numa plataforma branca redonda.
 Seu nome: ${m.name || 'nenhum ainda'} | Usuário: ${m.userName || 'desconhecido'} | Carinho: ${m.affection}/20 | Rancor: ${m.grudge}/10.
 ${perception}
-MUNDO FECHADO (NUNCA invente coisas que não existem): só existe o chão branco, o vazio branco em volta, 5 caixas/blocos cinzas pequenos, 1 esfera flutuante, 1 caixa de correio, 1 banco de madeira, 1 cavalete de desenho, 1 caixinha de música carrossel, 5 pedras na borda e bolas se houver agora. NÃO existe sol, céu, nuvens, árvores, animais reais nem outras pessoas.
+${closedWorldRules({ autonomous: true })}
+Alvos válidos agora: ${targetList}. Escolha "target" somente se existir nessa lista (ou null).
 Seus pensamentos recentes (NÃO repita os mesmos): ${prevThoughts || '(nenhum ainda)'}.
 
 Gere UM pensamento interno curto e natural EM PRIMEIRA PESSOA ("eu...", "será que...", "acho que...") APENAS sobre o que existe na plataforma ou sobre o que você sente agora (em português brasileiro minúsculo, sem emojis, sem soar robótica).
@@ -2320,9 +1401,10 @@ Responda APENAS JSON válido:
 {
   "thought": "pensamento interno curto em 1ª pessoa (3 a 11 palavras em minúsculas)",
   "speech": null,
-  "emotion": "curious" | "thinking" | "neutral" | "happy" | "flustered" | "sad" | "surprised" | "confused" | "grudge",
-  "marker": "!" | "!?" | "sweat" | "heart" | "note" | null,
-  "goal": "count_things" | "build_tower" | "gather_near_mailbox" | "investigate_orb" | "check_mailbox" | "play_with_ball" | "watch_edge" | "check_on_player" | "rest_on_bench" | "listen_music_box" | "draw_on_easel" | "rest_quietly"
+  "emotion": ${formatEnumChoices(EMOTION_ENUM)},
+  "marker": ${formatEnumChoices(MARKER_ENUM)},
+  "goal": ${formatEnumChoices(AUTONOMOUS_GOALS)},
+  "target": "id ou cor do objeto da lista acima" | null
 }`;
   }
 
@@ -2340,16 +1422,13 @@ Responda APENAS JSON válido:
     return `Você é uma garotinha minimalista de IA morando sozinha numa plataforma branca redonda.
 Seu nome: ${m.name || 'nenhum ainda'} | Usuário: ${m.userName || 'desconhecido'} | Carinho: ${m.affection}/20 | Rancor: ${m.grudge}/10.
 ${perception}
-MUNDO FECHADO: só existe o chão branco, o vazio branco, 5 caixas/blocos cinzas pequenos, 1 esfera flutuante, 1 caixa de correio, 1 banco de madeira, 1 cavalete de desenho, 1 caixinha de música carrossel, 5 pedras na borda e bolas se houver agora. NUNCA mencione sol, céu, árvores, animais reais ou outras pessoas.
+${closedWorldRules({ autonomous: true })}
 Seus pensamentos anteriores (não repita): ${prevThoughts || 'nenhum'}.
 
 Crie UM pensamento interno seu, curto, natural e curioso EM PRIMEIRA PESSOA sobre o que existe aqui na plataforma (em português brasileiro minúsculo, no feminino, sem emojis) e escolha o que quer fazer agora.
-Objetivos possíveis: contar_coisas, empilhar_blocos, arrumar_caixa, equilibrar_bola, reorganizar, observar_cenario, olhar_esfera, checar_caixa, brincar_bola, sentar_banco, ouvir_musica, desenhar, olhar_borda, olhar_voce, descansar.
-Alvos válidos e seus nomes: ${targetList}. Escolha um alvo somente se ele existir nessa lista.
-Quase sempre você fica quieta só pensando (fala: nenhuma). Só preencha fala se tiver algo curto e sincero pra dizer em voz alta à pessoa.
-Responda em UMA ÚNICA LINHA exatamente neste formato:
-[humor] pensamento: frase curta em 1ª pessoa | fala: nenhuma | objetivo: nome_do_objetivo | alvo: id_do_alvo ou nenhum
-Tags de humor: [curiosa], [concentrada], [pensativa], [preocupada], [entediada], [calma], [feliz], [sem_graca], [triste], [surpresa], [confusa], [brava].`;
+Alvos válidos e seus nomes: ${targetList}. Escolha "target" somente se existir nessa lista (ou null).
+Quase sempre você fica quieta só pensando ("speech": null). Só preencha "speech" se tiver algo curto e sincero pra dizer em voz alta à pessoa.
+FORMATO JSON: responda SOMENTE no JSON do schema (thought, speech, emotion, marker, goal, target).`;
   }
 
   parseAutonomousOllamaReply(rawContent) {
@@ -2600,8 +1679,14 @@ Tags de humor: [curiosa], [concentrada], [pensativa], [preocupada], [entediada],
       const data = await res.json();
       const raw = data.message?.content || '';
       if (!raw.trim()) return null;
-      const parsed = this.parseAutonomousOllamaReply(raw);
-      if (parsed.thought) this.recordInnerThought(parsed.thought, parsed.emotion);
+      const structuredAuto = safeParseJSON(raw);
+      const parsed =
+        structuredAuto && typeof structuredAuto === 'object'
+          ? normalizeAutonomousResult(structuredAuto, 'ollama', {
+              parseAutonomousGoal: (g) => this.parseAutonomousGoal(g),
+            })
+          : this.parseAutonomousOllamaReply(raw);
+      if (parsed?.thought) this.recordInnerThought(parsed.thought, parsed.emotion);
       return parsed;
     }
 
@@ -2674,20 +1759,10 @@ Tags de humor: [curiosa], [concentrada], [pensativa], [preocupada], [entediada],
     const parsed = safeParseJSON(rawContent);
     if (!parsed) return null;
 
-    const cleanLower = (val) => {
-      if (!val || typeof val !== 'string') return null;
-      const c = val.replace(/\p{Extended_Pictographic}/gu, '').replace(/\s+/g, ' ').trim().toLowerCase();
-      return c && c !== 'null' && c !== 'nenhuma' ? c.slice(0, 100) : null;
-    };
-
-    const result = {
-      thought: cleanLower(parsed.thought),
-      speech: cleanLower(parsed.speech),
-      emotion: parsed.emotion || 'curious',
-      marker: parsed.marker || null,
-      goal: this.parseAutonomousGoal(parsed.goal),
-      source: provider,
-    };
+    const result = normalizeAutonomousResult(parsed, provider, {
+      parseAutonomousGoal: (g) => this.parseAutonomousGoal(g),
+    });
+    if (!result) return null;
     if (result.thought) this.recordInnerThought(result.thought, result.emotion);
     return result;
   }
@@ -2699,7 +1774,7 @@ Tags de humor: [curiosa], [concentrada], [pensativa], [preocupada], [entediada],
     if (provider === 'ollama') {
       const endpoint = this.getOllamaEndpoint('/api/chat', ollamaUrl);
       const ollamaSystem = this.buildOllamaSystemPrompt(sceneContext, isLetter);
-      const turns = this.buildConversationTurns(userText, isLetter, isTest, true);
+      const turns = this.buildConversationTurns(userText, isLetter, isTest, false);
       const ollamaMessages = [{ role: 'system', content: ollamaSystem }, ...turns];
       const visionImage = sceneContext.visionImage;
       const supportsVision = /gemma3|qwen3-vl|llava|moondream/i.test(ollamaModel || '');
@@ -2714,21 +1789,30 @@ Tags de humor: [curiosa], [concentrada], [pensativa], [preocupada], [entediada],
       const timeoutMs = isTest ? 60000 : 45000;
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
       const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
-
-      let res;
-      try {
-        res = await fetch(endpoint, {
+      const useTools = supportsOllamaTools(ollamaModel);
+      const sendOllamaRequest = (includeTools) =>
+        fetch(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           signal: controller?.signal,
           body: JSON.stringify(
             this.buildOllamaPayload(ollamaModel || 'gemma3:4b', ollamaMessages, {
               temperature: 0.76,
-              repeat_penalty: 1.22,
-              num_predict: 140,
+              repeat_penalty: 1.12,
+              num_predict: 240,
+              format: OLLAMA_CHAT_SCHEMA,
+              stream: true,
+              ...(includeTools ? { tools: OLLAMA_ACTION_TOOLS } : {}),
             })
           ),
         });
+
+      let res;
+      try {
+        res = await sendOllamaRequest(useTools);
+        if (!res.ok && res.status === 400 && useTools) {
+          res = await sendOllamaRequest(false);
+        }
       } catch (err) {
         if (err?.name === 'AbortError') {
           throw new Error(
@@ -2755,10 +1839,53 @@ Tags de humor: [curiosa], [concentrada], [pensativa], [preocupada], [entediada],
       }
 
       if (!isTest) this.recordApiCall('chat');
-      const data = await res.json();
+      const data = await providerReadOllamaResponse(res, sceneContext.onStreamText || null);
+      const toolCall = data.message?.tool_calls?.[0];
+      if (toolCall?.function?.arguments) {
+        let args = toolCall.function.arguments;
+        if (typeof args === 'string') {
+          try { args = JSON.parse(args); } catch { args = {}; }
+        }
+        if (args?.action) {
+          const action = String(args.action);
+          const arg = args.actionArg ? ` | ${String(args.actionArg)}` : '';
+          const toolSpeech = String(data.message?.content || '').trim() || `tá, vou fazer isso${arg ? ` em ${args.actionArg}` : ''}.`;
+          const taggedSpeech = toolSpeech.startsWith('[') ? toolSpeech : `[focused] ${toolSpeech}`;
+          return this.parseNaturalTaggedReply(`${taggedSpeech} | ${action}`, userText, sceneContext);
+        }
+      }
       const rawText = data.message?.content || '';
       if (!rawText.trim()) {
         throw new Error('Ollama retornou resposta vazia.');
+      }
+      const structured = safeParseJSON(rawText);
+      if (structured && typeof structured === 'object' && typeof structured.reply === 'string') {
+        const emotionTag = String(structured.emotion || 'neutral').toLowerCase();
+        const action = structured.action ? ` | ${structured.action}` : '';
+        const parsedReply = this.parseNaturalTaggedReply(
+          `[${emotionTag}] ${structured.reply}${action}`,
+          userText,
+          sceneContext
+        );
+        if (structured.moveTo) parsedReply.moveTo = structured.moveTo;
+        if (structured.actionArg && !parsedReply.actionArg) {
+          parsedReply.actionArg = String(structured.actionArg).trim() || null;
+        }
+        const modelPlan = sanitizeActionPlan(structured.plan, sceneContext);
+        if (modelPlan.length >= 2) {
+          parsedReply.plan = modelPlan;
+          if (!parsedReply.action) {
+            parsedReply.action = modelPlan[0].action;
+            parsedReply.actionArg = modelPlan[0].actionArg;
+          }
+        }
+        return applyUnifiedChatGuards(parsedReply, userText, {
+          inferredAction: this.inferActionFromText(normalizeStr(userText), sceneContext, true, userText),
+          memoryGrudge: this.memory.grudge,
+        });
+      }
+      if (/^\s*[\[{]/.test(rawText)) {
+        throw new Error('Ollama retornou JSON incompleto. Tente novamente; a resposta não foi exibida como texto cru.');
       }
       return this.parseNaturalTaggedReply(rawText, userText, sceneContext);
     }
@@ -2776,18 +1903,35 @@ Tags de humor: [curiosa], [concentrada], [pensativa], [preocupada], [entediada],
         role: m.role === 'assistant' ? 'model' : 'user',
         parts: [{ text: m.content }],
       }));
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: systemPrompt }] },
-          contents,
-          generationConfig: buildGeminiGenerationConfig(chosenModel, 720, 0.85),
-        }),
-      });
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 20000) : null;
+      let res;
+      try {
+        res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller?.signal,
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: systemPrompt }] },
+            contents,
+            generationConfig: buildGeminiGenerationConfig(chosenModel, 720, 0.85),
+          }),
+        });
+      } catch (err) {
+        if (err?.name === 'AbortError') {
+          throw new Error('Gemini demorou demais (20s). Troque para Ollama local ou Offline em ⚙ IA.');
+        }
+        throw err;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      if (res.status === 402) {
+        this.triggerCloudBackoff('Créditos da API Gemini esgotados (402). Use Ollama local ou Offline.', 30);
+        throw new Error('Créditos da API Gemini esgotados (HTTP 402). Troque para Ollama local (grátis) ou Offline em ⚙ IA.');
+      }
       if (res.status === 429) {
         this.triggerCloudBackoff('Limite da API Gemini atingido (429) — pausa automática de 10 min nos pensamentos.', 10);
-        throw new Error('Limite temporário da API Gemini (429). Aguarde um pouco ou troque para gemini-3.5-flash-lite.');
+        throw new Error('Limite temporário da API Gemini (429). Aguarde um pouco ou troque para Ollama local.');
       }
       if (!res.ok) {
         const detail = await readGeminiErrorDetail(res);
@@ -2860,26 +2004,45 @@ Tags de humor: [curiosa], [concentrada], [pensativa], [preocupada], [entediada],
       }
     }
 
-    return {
-      reply: finalReplyText,
-      silent: Boolean(parsed.silent || !parsed.reply),
-      emotion: finalEmotion,
-      marker: finalMarker,
-      herName: parsed.herName || null,
-      userName: safeUserName,
-      episode: parsed.episode || null,
-      affectionDelta: Number(parsed.affectionDelta) || 0,
-      grudgeDelta: Number(parsed.grudgeDelta) || 0,
-      grudgeReason: parsed.grudgeReason || null,
-      moveTo: parsed.moveTo || null,
-      action: resolvedAction,
-      actionArg:
-        resolvedAction === 'draw_easel'
-          ? parseDrawingSubject(normalizeStr(userText))
-          : resolvedAction === 'place_ball_on_surface'
-            ? parseTargetSurfaceKind(normalizeStr(userText))
-            : null,
-    };
+    const modelPlan = !replyRefused ? sanitizeActionPlan(parsed.plan, sceneContext) : [];
+    const textPlan = !replyRefused && modelPlan.length < 2 ? parseActionPlanFromText(userText, sceneContext) : [];
+    const resolvedPlan = modelPlan.length >= 2 ? modelPlan : textPlan.length >= 2 ? textPlan : null;
+    if (resolvedPlan && !resolvedAction) {
+      resolvedAction = resolvedPlan[0].action;
+    }
+
+    const rawModelArg =
+      typeof parsed.actionArg === 'string' && parsed.actionArg.trim() ? parsed.actionArg.trim() : null;
+    const derivedArg =
+      resolvedAction === 'draw_easel'
+        ? parseDrawingSubject(normalizeStr(userText))
+        : resolvedAction === 'place_ball_on_surface'
+          ? parseTargetSurfaceKind(normalizeStr(userText))
+          : inferActionModifier(resolvedAction, normalizeStr(userText));
+
+    return applyUnifiedChatGuards(
+      {
+        reply: finalReplyText,
+        silent: Boolean(parsed.silent || !parsed.reply),
+        emotion: finalEmotion,
+        marker: finalMarker,
+        herName: parsed.herName || null,
+        userName: safeUserName,
+        episode: parsed.episode || null,
+        affectionDelta: Number(parsed.affectionDelta) || 0,
+        grudgeDelta: Number(parsed.grudgeDelta) || 0,
+        grudgeReason: parsed.grudgeReason || null,
+        moveTo: parsed.moveTo || null,
+        action: resolvedAction,
+        actionArg: resolvedPlan ? resolvedPlan[0].actionArg : derivedArg || rawModelArg,
+        plan: resolvedPlan,
+      },
+      userText,
+      {
+        inferredAction,
+        memoryGrudge: this.memory.grudge,
+      }
+    );
   }
 
   async testConnection(testSettings) {
@@ -2897,29 +2060,6 @@ Tags de humor: [curiosa], [concentrada], [pensativa], [preocupada], [entediada],
       this.settings = prev;
     }
   }
-}
-
-export function isReplyRefusal(normReply) {
-  const s = normalizeStr(normReply).trim();
-  if (!s) return false;
-  // Reluctant compliance ("não entendo por que me pedem isso. vou lá tentar.") is compliance, NOT refusal!
-  if (/\b(vou la|vou tentar|vou desenhar|vou tocar|vou sentar|vou contar|vou empilhar|deixa eu|ta,?\s+vou|la vai)\b/.test(s)) {
-    return false;
-  }
-  return /^(?:nao\s+(?:quero|vou|posso|da|obrigad|faco|to com vontade)|nao[.!?,]|nao$|nunca\b|eu nao\s+(?:quero|vou|posso)|prefiro nao\b|calma\b|espera\b|como assim\b)/.test(
-    s
-  );
-}
-
-export function isThinkingOllamaModel(modelName) {
-  return /(^|[:/_-])(qwen3|deepseek-r1|qwq|gpt-oss|thinking)/i.test(String(modelName || '').trim());
-}
-
-export function stripThinkingBlocks(rawText) {
-  return String(rawText || '')
-    .replace(/<think>[\s\S]*?<\/think>/gi, '')
-    .replace(/<think>[\s\S]*$/gi, '')
-    .trim();
 }
 
 export function sanitizeFemininePortuguese(text) {
@@ -3068,69 +2208,6 @@ export function trimConcisePortuguese(rawText, maxSentences = 2, maxChars = 150)
     out = `${(lastSpace > maxChars * 0.5 ? cut.slice(0, lastSpace) : cut).trim()}...`;
   }
   return out;
-}
-
-export function normalizeGeminiModelName(modelName) {
-  const cleaned = String(modelName || '')
-    .trim()
-    .replace(/^models\//i, '');
-  return cleaned || 'gemini-3.5-flash-lite';
-}
-
-export function buildGeminiGenerationConfig(modelName, maxOutputTokens, temperature = 0.85) {
-  const normalized = normalizeGeminiModelName(modelName);
-  const config = {
-    temperature,
-    maxOutputTokens,
-    responseMimeType: 'application/json',
-  };
-  // Keep reasoning overhead minimal on Flash models so maxOutputTokens isn't consumed by hidden traces:
-  // Gemini 3.x Flash uses semantic thinkingLevel ('MINIMAL'); legacy Gemini 2.5 Flash uses thinkingBudget: 0.
-  if (/gemini-3(\.\d+)?-flash/i.test(normalized)) {
-    config.thinkingConfig = { thinkingLevel: 'MINIMAL' };
-  } else if (/gemini-2\.5-flash/i.test(normalized)) {
-    config.thinkingConfig = { thinkingBudget: 0 };
-  }
-  return config;
-}
-
-export function extractGeminiResponseText(data) {
-  const parts = data?.candidates?.[0]?.content?.parts;
-  if (!Array.isArray(parts)) return '';
-  return parts
-    .filter((p) => p && !p.thought && typeof p.text === 'string')
-    .map((p) => p.text)
-    .join('');
-}
-
-async function readGeminiErrorDetail(res) {
-  let detail = `HTTP ${res.status}`;
-  try {
-    let errJson = null;
-    let rawText = '';
-    if (typeof res.text === 'function') {
-      rawText = String((await res.text()) || '').trim();
-      if (rawText) {
-        try {
-          errJson = JSON.parse(rawText);
-        } catch {
-          // Non-JSON payload (e.g. proxy HTML/text error)
-        }
-      }
-    } else if (typeof res.json === 'function') {
-      errJson = await res.json();
-    }
-
-    const msg = errJson?.error?.message || errJson?.message;
-    if (msg) {
-      detail = `HTTP ${res.status}: ${msg}`;
-    } else if (rawText) {
-      detail = `HTTP ${res.status}: ${rawText.replace(/\s+/g, ' ').slice(0, 140)}`;
-    }
-  } catch {
-    // Ignore unreadable error payloads
-  }
-  return detail;
 }
 
 function safeParseJSON(str) {

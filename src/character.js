@@ -548,6 +548,27 @@ export function createCharacter(scene, platformRadius, props) {
   emoteSprite.scale.set(0.68, 0.51, 1);
   root.add(emoteSprite);
 
+  // Minimalist cel-shaded ink pointing cue (3 subtle ink dots + tiny chevron extending from her pointing hand!)
+  const pointCueGroup = new THREE.Group();
+  pointCueGroup.visible = false;
+  const pointCueMat = new THREE.MeshBasicMaterial({
+    color: INK_COLOR,
+    transparent: true,
+    opacity: 0.85,
+  });
+  for (let i = 0; i < 3; i++) {
+    const dot = new THREE.Mesh(new THREE.SphereGeometry(0.032 - i * 0.004, 10, 8), pointCueMat);
+    dot.position.set(0, 0, 0.22 + i * 0.20);
+    dot.raycast = () => {};
+    pointCueGroup.add(dot);
+  }
+  const tipCone = new THREE.Mesh(new THREE.ConeGeometry(0.058, 0.14, 10), pointCueMat);
+  tipCone.rotation.x = Math.PI / 2;
+  tipCone.position.set(0, 0, 0.82);
+  tipCone.raycast = () => {};
+  pointCueGroup.add(tipCone);
+  root.add(pointCueGroup);
+
   // Mark all character meshes for click picking
   root.traverse((obj) => {
     if (obj.isMesh && obj !== heldLetterMesh) {
@@ -573,11 +594,24 @@ export function createCharacter(scene, platformRadius, props) {
   let reachHands = 'right'; // 'right' | 'both'
   let kickTimer = 0;
   let waveTimer = 0;
+  let pointTimer = 0;
+  let pointDuration = 2.4;
+  let pointTarget = null; // { x, y, z } world position she is pointing toward
+  let pointHand = 'right'; // 'left' | 'right'
   let startleTimer = 0;
   let spinTimer = 0;
   let nodTimer = 0;
   let nodSide = 1;
+  let thinkTiltTimer = 1.8;
+  let thinkTiltTarget = 0;
+  let ambientGazeTarget = null;
+  let ambientGazeTimer = 1.6;
   let isPeekingDown = false;
+  let isCrouching = false;
+  let crouchTimer = 0;
+  let crouchAmount = 0;
+  let isRunning = false;
+  let runBlend = 0;
   let handsTucked = false; // Hands tucked closely near chest/collar while observing props!
   let holdingItem = null; // null | 'ball' | 'block' | 'letter' — cradling an interactive object between both hands!
   let isSitting = false;
@@ -641,11 +675,11 @@ export function createCharacter(scene, platformRadius, props) {
       gazeBiasX: 0, gazeBiasY: 3, happyWeight: 0, chevronWeight: 0,
     },
     sad: {
-      rL: 31, rR: 31, eyeYOff: 5,
-      lidClipL: 0.33, lidClipR: 0.33, lidTiltL: -0.82, lidTiltR: -0.82, lidLineAlpha: 0.28,
-      browYL: -31, browYR: -31, browTiltL: -0.96, browTiltR: -0.96, browArchL: 2.5, browArchR: 2.5, browW: 7.6,
-      frownAlpha: 0, gloomAlpha: 0.12, blushAlpha: 0.14,
-      gazeBiasX: 0, gazeBiasY: 8, happyWeight: 0, chevronWeight: 0,
+      rL: 31, rR: 31, eyeYOff: 10,
+      lidClipL: 0.56, lidClipR: 0.56, lidTiltL: -0.42, lidTiltR: -0.42, lidLineAlpha: 0.96,
+      browYL: -24, browYR: -24, browTiltL: -0.68, browTiltR: -0.68, browArchL: 2.2, browArchR: 2.2, browW: 6.4,
+      frownAlpha: 0, gloomAlpha: 0.10, blushAlpha: 0.24,
+      gazeBiasX: 0, gazeBiasY: 11, happyWeight: 0, chevronWeight: 0,
     },
     grudge: {
       rL: 33, rR: 33, eyeYOff: 4,
@@ -676,11 +710,11 @@ export function createCharacter(scene, platformRadius, props) {
       gazeBiasX: 2, gazeBiasY: 0, happyWeight: 0, chevronWeight: 0,
     },
     flustered: {
-      rL: 32, rR: 32, eyeYOff: 0,
-      lidClipL: 0, lidClipR: 0, lidTiltL: 0, lidTiltR: 0, lidLineAlpha: 0,
-      browYL: -34, browYR: -34, browTiltL: -0.74, browTiltR: -0.74, browArchL: 1.5, browArchR: 1.5, browW: 7.2,
-      frownAlpha: 0, gloomAlpha: 0, blushAlpha: 0.50,
-      gazeBiasX: 0, gazeBiasY: 0, happyWeight: 0, chevronWeight: 1,
+      rL: 31, rR: 31, eyeYOff: 1,
+      lidClipL: 0.14, lidClipR: 0.14, lidTiltL: -0.18, lidTiltR: -0.18, lidLineAlpha: 0.32,
+      browYL: -32, browYR: -32, browTiltL: -0.34, browTiltR: -0.34, browArchL: 0.5, browArchR: 0.5, browW: 6.8,
+      frownAlpha: 0, gloomAlpha: 0, blushAlpha: 0.22,
+      gazeBiasX: 9, gazeBiasY: 2, happyWeight: 0, chevronWeight: 0,
     },
   };
 
@@ -1244,6 +1278,33 @@ export function createCharacter(scene, platformRadius, props) {
     waveTimer = 1.45;
   }
 
+  function pointAt(worldPos, duration = 2.4) {
+    if (!worldPos) {
+      pointTimer = 0;
+      pointTarget = null;
+      return;
+    }
+    pointTarget = {
+      x: Number(worldPos.x) || 0,
+      y: typeof worldPos.y === 'number' ? worldPos.y : 0.65,
+      z: Number(worldPos.z) || 0,
+    };
+    pointDuration = Math.max(0.8, duration);
+    pointTimer = pointDuration;
+
+    // Pick the hand on the side of the target relative to her current facing!
+    const dx = pointTarget.x - root.position.x;
+    const dz = pointTarget.z - root.position.z;
+    const cosY = Math.cos(root.rotation.y);
+    const sinY = Math.sin(root.rotation.y);
+    const localX = dx * cosY - dz * sinY;
+    pointHand = localX < -0.15 ? 'left' : 'right';
+
+    // Turn gently toward the object so the pointing silhouette reads super clearly!
+    lookAt(pointTarget.x, pointTarget.z);
+    setWatchTarget(pointTarget);
+  }
+
   function startleHop() {
     // Tiny startled hop back when an object unexpectedly moves/bounces!
     startleTimer = 0.44;
@@ -1278,8 +1339,23 @@ export function createCharacter(scene, platformRadius, props) {
     isPeekingDown = Boolean(active);
   }
 
+  function setCrouching(active, duration = 0) {
+    isCrouching = Boolean(active);
+    crouchTimer = active && duration > 0 ? duration : 0;
+  }
+
+  function setRunning(active) {
+    isRunning = Boolean(active);
+    if (isRunning) {
+      speedMultiplier = Math.max(speedMultiplier, 1.56);
+    } else if (speedMultiplier > 1.35) {
+      speedMultiplier = 1.0;
+    }
+  }
+
   function setSpeedMultiplier(mult = 1.0) {
-    speedMultiplier = Math.max(0.45, Math.min(1.55, mult));
+    speedMultiplier = Math.max(0.45, Math.min(1.68, mult));
+    if (speedMultiplier < 1.32) isRunning = false;
   }
 
   function glanceAt(gx, gy) {
@@ -1369,7 +1445,7 @@ export function createCharacter(scene, platformRadius, props) {
   // Frame-rate independent exponential damping factor
   const damp = (lambda, dt) => 1 - Math.exp(-lambda * dt);
 
-  function update(dt, t) {
+  function update(dt, t, cameraPos = null) {
     // Natural mood-aware blinking cycle (heavier slower blinks when bored, steadier when focused!)
     blinkTimer -= dt;
     if (blinkTimer <= 0) {
@@ -1414,6 +1490,9 @@ export function createCharacter(scene, platformRadius, props) {
     let microSignal = 0;
     if (mood === 'worried') {
       microSignal = Math.sin(t * 6.5) * 0.42;
+    } else if (mood === 'sad') {
+      // Slow melancholic sigh / heavy eyelid droop micro-motion
+      microSignal = Math.sin(t * 1.15) * 0.38;
     } else if (mood === 'grudge') {
       microSignal = Math.sin(t * 4.5) * 0.16;
     } else if (mood === 'bored') {
@@ -1437,49 +1516,126 @@ export function createCharacter(scene, platformRadius, props) {
         if (!isMoving && Math.abs(relYaw) > 0.52) {
           targetFacingY = desiredYaw;
         }
-        watchHeadYaw = Math.max(-0.52, Math.min(0.52, relYaw * 0.72));
-        const dy = watchTarget.y - 1.38;
-        const elev = Math.atan2(dy, Math.max(0.45, wDist));
-        watchHeadPitch = Math.max(-0.26, Math.min(0.32, -elev * 0.58));
+        watchHeadYaw = Math.max(-0.56, Math.min(0.56, relYaw * 0.78));
+        const dy = watchTarget.y - (1.38 - crouchAmount * 0.20);
+        const elev = Math.atan2(dy, Math.max(0.55, wDist));
+        // Keep head pitch gentle (especially while walking!) so her hair & collar stay clean;
+        // her emerald eyes carry the rest of the downward look!
+        const maxDownPitch = isMoving ? 0.12 : 0.20;
+        watchHeadPitch = Math.max(-0.20, Math.min(maxDownPitch, -elev * 0.36));
 
-        targetEyeGazeX = Math.max(-14, Math.min(14, relYaw * 16));
+        targetEyeGazeX = Math.max(-15, Math.min(15, relYaw * 18));
         targetEyeGazeY = Math.max(-9, Math.min(11, -elev * 14));
       }
+    } else if (isDrawing) {
+      // Eyes follow her hand strokes across the easel canvas
+      targetEyeGazeX = Math.sin(t * 4.5) * 4.5;
+      targetEyeGazeY = -2 + Math.cos(t * 3.2) * 2.0;
+    } else if (holdingItem === 'letter') {
+      // Eyes scan down across the letter held in her hands
+      targetEyeGazeX = Math.sin(t * 2.4) * 6;
+      targetEyeGazeY = 8;
+    } else if (isCrouching || crouchAmount > 0.28 || isPeekingDown) {
+      // Looking down toward the floor / Tic-Tac-Toe board / low item
+      targetEyeGazeX = Math.sin(t * 1.8) * 3.5;
+      targetEyeGazeY = 9;
+    } else if (holdingItem === 'block' || holdingItem === 'ball') {
+      // Glances down toward the cube or ball she is carrying
+      targetEyeGazeX = (root.rotation.y - prevYaw) * 18;
+      targetEyeGazeY = 5.5;
+    } else if (isMoving) {
+      // Looks naturally ahead into her movement direction & turns!
+      const dxMove = targetPos.x - root.position.x;
+      const dzMove = targetPos.z - root.position.z;
+      const moveYaw = Math.atan2(dxMove, dzMove);
+      let relMoveYaw = moveYaw - root.rotation.y;
+      while (relMoveYaw > Math.PI) relMoveYaw -= Math.PI * 2;
+      while (relMoveYaw < -Math.PI) relMoveYaw += Math.PI * 2;
+      targetEyeGazeX = Math.max(-12, Math.min(12, relMoveYaw * 16));
+      targetEyeGazeY = runBlend > 0.3 ? -1 : 1.5;
     } else {
-      eyeGlanceTimer -= dt;
-      if (eyeGlanceTimer <= 0) {
-        if (isPeekingDown) {
-          targetEyeGazeX = (Math.random() - 0.5) * 10;
-          targetEyeGazeY = 8;
-        } else if (mood === 'worried') {
-          // Subtle nervous side-to-side darting glances
-          targetEyeGazeX = (Math.random() < 0.5 ? -1 : 1) * (5 + Math.random() * 7);
-          targetEyeGazeY = 1 + Math.random() * 4;
-        } else if (mood === 'bored') {
-          targetEyeGazeX = -6 + Math.random() * 14;
-          targetEyeGazeY = 2 + Math.random() * 4;
-        } else if (mood === 'focused') {
-          targetEyeGazeX = (Math.random() - 0.5) * 4;
-          targetEyeGazeY = 0;
-        } else if (isMoving) {
-          targetEyeGazeX = (Math.random() - 0.5) * 12;
-          targetEyeGazeY = (Math.random() - 0.5) * 4;
+      // Ambient 3D gaze: when idle/sitting/thinking, actually glance at real 3D props in the scene or up at the camera!
+      ambientGazeTimer -= dt;
+      if (ambientGazeTimer <= 0) {
+        ambientGazeTimer = mood === 'worried' ? 1.1 + Math.random() * 1.1 : 2.4 + Math.random() * 2.6;
+        const roll = Math.random();
+        if (cameraPos && roll < 0.36 && mood !== 'bored') {
+          ambientGazeTarget = {
+            x: cameraPos.x,
+            y: Math.min(2.6, Math.max(1.3, cameraPos.y * 0.35)),
+            z: cameraPos.z,
+          };
+        } else if (Array.isArray(props) && props.length > 0 && roll < 0.88) {
+          // Prefer non-held props within a comfortable ±115° field of view
+          const fovCandidates = [];
+          for (const p of props) {
+            if (!p || p.isHeld) continue;
+            const pdx = p.x - root.position.x;
+            const pdz = p.z - root.position.z;
+            const pDist = Math.hypot(pdx, pdz);
+            if (pDist < 0.35) continue;
+            let rel = Math.atan2(pdx, pdz) - root.rotation.y;
+            while (rel > Math.PI) rel -= Math.PI * 2;
+            while (rel < -Math.PI) rel += Math.PI * 2;
+            if (Math.abs(rel) <= 2.0) {
+              fovCandidates.push({
+                x: p.x,
+                y: typeof p.touchHeight === 'number' ? p.touchHeight : p.isBlock ? 0.35 : 0.65,
+                z: p.z,
+              });
+            }
+          }
+          if (fovCandidates.length > 0) {
+            ambientGazeTarget = fovCandidates[Math.floor(Math.random() * fovCandidates.length)];
+          } else {
+            ambientGazeTarget = null;
+          }
         } else {
-          const roll = Math.random();
-          if (roll < 0.45) {
+          ambientGazeTarget = null;
+        }
+      }
+
+      if (ambientGazeTarget && mood !== 'thinking') {
+        const adx = ambientGazeTarget.x - root.position.x;
+        const adz = ambientGazeTarget.z - root.position.z;
+        const aDist = Math.hypot(adx, adz);
+        if (aDist > 0.12) {
+          let relYaw = Math.atan2(adx, adz) - root.rotation.y;
+          while (relYaw > Math.PI) relYaw -= Math.PI * 2;
+          while (relYaw < -Math.PI) relYaw += Math.PI * 2;
+          const dy = ambientGazeTarget.y - (1.38 - crouchAmount * 0.24);
+          const elev = Math.atan2(dy, Math.max(0.55, aDist));
+          watchHeadYaw = Math.max(-0.42, Math.min(0.42, relYaw * 0.55));
+          watchHeadPitch = Math.max(-0.20, Math.min(0.24, -elev * 0.45));
+          targetEyeGazeX = Math.max(-14, Math.min(14, relYaw * 15));
+          targetEyeGazeY = Math.max(-8, Math.min(10, -elev * 13));
+        }
+      } else {
+        eyeGlanceTimer -= dt;
+        if (eyeGlanceTimer <= 0) {
+          if (mood === 'worried') {
+            targetEyeGazeX = (Math.random() < 0.5 ? -1 : 1) * (5 + Math.random() * 7);
+            targetEyeGazeY = 1 + Math.random() * 4;
+          } else if (mood === 'bored') {
+            targetEyeGazeX = -6 + Math.random() * 14;
+            targetEyeGazeY = 2 + Math.random() * 4;
+          } else if (mood === 'focused') {
+            targetEyeGazeX = (Math.random() - 0.5) * 4;
+            targetEyeGazeY = 0;
+          } else if (mood === 'thinking') {
+            targetEyeGazeX = (thinkTiltTarget >= 0 ? 1 : -1) * (6 + Math.random() * 6);
+            targetEyeGazeY = -3 + Math.random() * 3;
+          } else {
             targetEyeGazeX = 0;
             targetEyeGazeY = -1;
-          } else {
-            targetEyeGazeX = (Math.random() - 0.5) * 22;
-            targetEyeGazeY = (Math.random() - 0.5) * 12;
           }
+          eyeGlanceTimer = mood === 'worried' ? 0.65 + Math.random() * 0.9 : 1.4 + Math.random() * 2.0;
         }
-        eyeGlanceTimer = mood === 'worried' ? 0.65 + Math.random() * 0.9 : mood === 'bored' ? 2.4 + Math.random() * 2.2 : 1.1 + Math.random() * 2.1;
       }
     }
 
-    eyeGazeX += (targetEyeGazeX - eyeGazeX) * damp(10, dt);
-    eyeGazeY += (targetEyeGazeY - eyeGazeY) * damp(10, dt);
+    eyeGazeX += (targetEyeGazeX - eyeGazeX) * damp(watchTarget ? 13 : 10, dt);
+    eyeGazeY += (targetEyeGazeY - eyeGazeY) * damp(watchTarget ? 13 : 10, dt);
 
     // Smooth talking mouth lip-sync animation while speaking!
     if (isTalking) {
@@ -1545,6 +1701,8 @@ export function createCharacter(scene, platformRadius, props) {
 
       if (dist < 0.08 || (dist < 0.52 && stuckTimer > 0.65) || stuckTimer > 2.4) {
         isMoving = false;
+        isRunning = false;
+        if (speedMultiplier > 1.32) speedMultiplier = 1.0;
         stuckTimer = 0;
         if (onArriveCallback) {
           const cb = onArriveCallback;
@@ -1552,6 +1710,11 @@ export function createCharacter(scene, platformRadius, props) {
           cb();
         }
       } else {
+        // Ease smoothly out of a jog as she nears her destination so she doesn't skid into objects!
+        if (isRunning && dist < 1.35) {
+          isRunning = false;
+          speedMultiplier = 1.0;
+        }
         let dirX = dx / dist;
         let dirZ = dz / dist;
 
@@ -1644,24 +1807,35 @@ export function createCharacter(scene, platformRadius, props) {
     const clampedYawVel = Math.max(-4, Math.min(4, yawVel));
     smoothTurnBank += (clampedYawVel * -0.045 - smoothTurnBank) * damp(8.0, dt);
 
-    // Continuous walkBlend & continuous walkPhase (zero snap when starting or stopping!)
+    // Continuous walkBlend, runBlend & continuous walkPhase (zero snap when starting or stopping!)
     const targetWalkBlend = Math.min(1, speed / (maxSpeed * 0.75));
     walkBlend += (targetWalkBlend - walkBlend) * damp(8.5, dt);
-    walkPhase += (1.2 + speed * 4.9) * dt * (walkBlend > 0.01 ? 1 : 0);
+    const targetRunBlend =
+      !isSitting && (isRunning || speedMultiplier >= 1.32) && speed > maxSpeed * 0.95 ? 1 : 0;
+    runBlend += (targetRunBlend - runBlend) * damp(9.0, dt);
+    walkPhase += (1.2 + speed * (4.9 + runBlend * 1.15)) * dt * (walkBlend > 0.01 ? 1 : 0);
+
+    if (crouchTimer > 0) {
+      crouchTimer = Math.max(0, crouchTimer - dt);
+      if (crouchTimer === 0) isCrouching = false;
+    }
 
     // --- Fluid Body Bounce, Lean, Sway & Squash-and-Stretch ---
     const breathSpeed =
-      mood === 'sad' || mood === 'bored'
-        ? 1.45
-        : mood === 'worried'
-          ? 2.85
-          : mood === 'curious' || mood === 'happy'
-            ? 2.45
-            : 2.1;
-    const breathY = Math.sin(t * breathSpeed) * (mood === 'bored' ? 0.018 : 0.014);
-    const walkBounce = Math.abs(Math.sin(walkPhase)) * 0.082 * walkBlend;
-    const walkSwayZ = Math.sin(walkPhase) * 0.062 * walkBlend;
-    const forwardLeanX = (speed / maxSpeed) * 0.085;
+      mood === 'sad'
+        ? 1.15
+        : mood === 'bored'
+          ? 1.45
+          : mood === 'worried'
+            ? 2.85
+            : mood === 'curious' || mood === 'happy'
+              ? 2.45
+              : 2.1;
+    const breathY = Math.sin(t * breathSpeed) * (mood === 'sad' ? 0.022 : mood === 'bored' ? 0.018 : 0.014);
+    const sadBounceScale = mood === 'sad' ? 0.62 : 1.0;
+    const walkBounce = Math.abs(Math.sin(walkPhase)) * (0.082 + 0.072 * runBlend) * walkBlend * sadBounceScale;
+    const walkSwayZ = Math.sin(walkPhase) * (0.062 + 0.032 * runBlend) * walkBlend * sadBounceScale;
+    const forwardLeanX = (speed / maxSpeed) * 0.085 + runBlend * 0.11;
 
     let hopY = 0;
     let squashY = 1;
@@ -1725,22 +1899,30 @@ export function createCharacter(scene, platformRadius, props) {
       squashXZ - walkStretch * 0.5
     );
 
-    const peekLeanX = isPeekingDown ? 0.14 : 0;
+    // Smooth crouch/kneel pose (triggered explicitly for floor Tic-Tac-Toe / admiring low objects, or automatically when reaching low!)
+    const autoLowCrouch = !isSitting && reachHeight === 'low' ? reachProgress * 0.85 : 0;
+    const targetCrouch = !isSitting && !isMoving ? Math.max(isCrouching ? 1 : 0, autoLowCrouch) : 0;
+    crouchAmount += (targetCrouch - crouchAmount) * damp(10.5, dt);
+
+    const peekLeanX = isPeekingDown ? 0.07 : 0;
     const reachLeanX =
-      reachProgress * (reachHeight === 'low' ? 0.22 : reachHeight === 'mid' ? 0.10 : -0.05);
+      reachProgress * (reachHeight === 'low' ? 0.08 : reachHeight === 'mid' ? 0.08 : -0.04);
+    const crouchLeanX = crouchAmount * 0.14;
+    const sadLeanX = mood === 'sad' && !isSitting ? 0.085 : 0;
+    const sadSlumpY = mood === 'sad' && !isSitting ? -0.045 : 0;
     const kickLeanX = -kickProgress * 0.09;
-    const crouchY = reachHeight === 'low' ? -reachProgress * 0.06 : 0;
+    const crouchY = -crouchAmount * 0.20;
 
     const sitSwayZ = isSitting ? Math.sin(t * 1.45) * 0.032 : 0;
-    bodyGroup.position.y += (breathY + walkBounce + hopY + crouchY - bodyGroup.position.y) * damp(16, dt);
-    bodyGroup.rotation.x +=
-      (forwardLeanX + startleLeanX + peekLeanX + reachLeanX + kickLeanX - bodyGroup.rotation.x) * damp(11, dt);
+    const totalBodyLeanX = Math.max(-0.14, Math.min(0.24, forwardLeanX + startleLeanX + peekLeanX + reachLeanX + crouchLeanX + sadLeanX + kickLeanX));
+    bodyGroup.position.y += (breathY + walkBounce + hopY + crouchY + sadSlumpY - bodyGroup.position.y) * damp(16, dt);
+    bodyGroup.rotation.x += (totalBodyLeanX - bodyGroup.rotation.x) * damp(11, dt);
     bodyGroup.rotation.z += (walkSwayZ + smoothTurnBank + sitSwayZ - bodyGroup.rotation.z) * damp(10, dt);
 
-    // Stepping little boots (+ cute forward kick on right boot / gentle seated dangle over front slat!)
-    const footStride = Math.sin(walkPhase) * 0.10 * walkBlend;
-    const leftLift = Math.max(0, Math.sin(walkPhase)) * 0.038 * walkBlend;
-    const rightLift = Math.max(0, -Math.sin(walkPhase)) * 0.038 * walkBlend;
+    // Stepping little boots (+ energetic jog stride & lift + cute forward kick on right boot / seated dangle!)
+    const footStride = Math.sin(walkPhase) * (0.10 + 0.065 * runBlend) * walkBlend;
+    const leftLift = Math.max(0, Math.sin(walkPhase)) * (0.038 + 0.036 * runBlend) * walkBlend;
+    const rightLift = Math.max(0, -Math.sin(walkPhase)) * (0.038 + 0.036 * runBlend) * walkBlend;
     const sitFootZ = isSitting ? 0.24 : 0;
     const sitFootY = isSitting ? -0.025 : 0;
     const sitSwingL = isSitting ? Math.sin(t * 2.1) * 0.028 : 0;
@@ -1750,25 +1932,51 @@ export function createCharacter(scene, platformRadius, props) {
     leftFoot.position.y += (0.058 + leftLift + sitFootY - leftFoot.position.y) * damp(14, dt);
     rightFoot.position.y += (0.058 + rightLift + sitFootY + kickProgress * 0.11 - rightFoot.position.y) * damp(18, dt);
 
+    // Occasional thoughtful head tilt when thinking, curious, or quietly idling
+    if (!isMoving && (mood === 'thinking' || mood === 'curious' || mood === 'neutral')) {
+      thinkTiltTimer -= dt;
+      if (thinkTiltTimer <= 0) {
+        if (mood === 'thinking') {
+          // Strong, unmistakable inquisitive head tilt while thinking!
+          thinkTiltTarget = Math.random() < 0.78 ? (Math.random() < 0.5 ? 1 : -1) * (0.20 + Math.random() * 0.06) : 0;
+          thinkTiltTimer = 2.0 + Math.random() * 2.2;
+        } else if (mood === 'curious') {
+          thinkTiltTarget = Math.random() < 0.55 ? (Math.random() < 0.5 ? 1 : -1) * 0.16 : 0;
+          thinkTiltTimer = 2.4 + Math.random() * 2.4;
+        } else {
+          // Rare subtle pensive head tilt when standing calmly
+          thinkTiltTarget = Math.random() < 0.28 ? (Math.random() < 0.5 ? 1 : -1) * 0.14 : 0;
+          thinkTiltTimer = 3.2 + Math.random() * 3.2;
+        }
+      }
+    } else {
+      thinkTiltTarget = 0;
+    }
+
     // --- Fluid Head Tilt, Micro-Sway & Live Object Tracking ---
-    let targetHeadZ = Math.sin(t * 1.3) * 0.025;
-    let targetHeadX = Math.sin(t * 1.9) * 0.015 + watchHeadPitch;
+    let targetHeadZ = Math.sin(t * 1.3) * 0.022 + thinkTiltTarget;
+    let targetHeadX =
+      Math.sin(t * 1.9) * 0.015 +
+      watchHeadPitch +
+      (holdingItem === 'letter' ? 0.11 : holdingItem ? 0.05 : 0);
     let targetHeadY = clampedYawVel * 0.08 + watchHeadYaw;
 
     if (isPeekingDown) {
-      targetHeadX += 0.22;
-      targetHeadZ += Math.sin(t * 2.1) * 0.06;
+      targetHeadX += 0.10;
+      targetHeadZ += Math.sin(t * 2.1) * 0.05;
     } else if (mood === 'grudge') {
       // Intense lowered angry glare posture
-      targetHeadX += 0.14;
+      targetHeadX += 0.11;
       targetHeadZ = 0;
     } else if (mood === 'flustered') {
-      targetHeadZ -= 0.12;
-      targetHeadX += 0.06;
+      targetHeadZ -= 0.06;
+      targetHeadX += 0.03;
     } else if (mood === 'surprised') {
       targetHeadX -= 0.08;
     } else if (mood === 'sad') {
-      targetHeadX += 0.24;
+      // Gently tucked head looking down toward the floor (matching reference posture)
+      targetHeadX += 0.18;
+      targetHeadZ = Math.sin(t * 0.85) * 0.025;
     } else if (mood === 'worried') {
       targetHeadX += 0.12;
       targetHeadZ -= 0.08 + Math.sin(t * 4.2) * 0.02;
@@ -1800,6 +2008,8 @@ export function createCharacter(scene, platformRadius, props) {
       targetHeadZ += Math.sin(np * Math.PI) * 0.11 * nodSide;
     }
 
+    // Final safety clamp on head pitch so hair never clips into collar/neck
+    targetHeadX = Math.max(-0.22, Math.min(0.24, targetHeadX));
     headGroup.rotation.z += (targetHeadZ - headGroup.rotation.z) * damp(6.5, dt);
     headGroup.rotation.x += (targetHeadX - headGroup.rotation.x) * damp(7.0, dt);
     headGroup.rotation.y += (targetHeadY - headGroup.rotation.y) * damp(8.0, dt);
@@ -1852,9 +2062,10 @@ export function createCharacter(scene, platformRadius, props) {
       handBaseX = 0.26;
       handBaseZ = 0.30;
     } else if (mood === 'sad') {
-      handBaseY = 0.34;
-      handBaseX = 0.32;
-      handBaseZ = 0.34;
+      // Hands hang very low right beside the bottom hem of her cloak (matching reference pose!)
+      handBaseY = 0.22;
+      handBaseX = 0.44;
+      handBaseZ = 0.18;
     } else if (mood === 'grudge') {
       // Tense stiff hands held firmly at sides/slightly forward when angry
       handBaseY = 0.43;
@@ -1878,8 +2089,12 @@ export function createCharacter(scene, platformRadius, props) {
     }
 
     const isHolding = Boolean(holdingItem);
-    const handSwing = isHolding ? 0 : Math.sin(walkPhase) * 0.14 * walkBlend;
-    const floatAmp = isHolding ? 0.010 : mood === 'grudge' || mood === 'focused' ? 0.008 : 0.028;
+    const handSwing = isHolding ? 0 : Math.sin(walkPhase) * (0.14 + 0.10 * runBlend) * walkBlend;
+    if (!isHolding && crouchAmount > 0.05) {
+      handBaseY -= crouchAmount * 0.18;
+      handBaseZ += crouchAmount * 0.14;
+    }
+    const floatAmp = isHolding ? 0.010 : mood === 'sad' ? 0.006 : mood === 'grudge' || mood === 'focused' ? 0.008 : 0.028;
     const handFloatL = Math.sin(t * 2.3) * floatAmp;
     const handFloatR = Math.sin(t * 2.3 + 1.0) * floatAmp;
     const turnTrailZ = isHolding ? 0 : clampedYawVel * 0.032;
@@ -1902,24 +2117,73 @@ export function createCharacter(scene, platformRadius, props) {
     const drawOffsetY = isDrawing ? Math.cos(t * 5.4) * 0.12 + 0.48 : 0;
     const drawOffsetZ = isDrawing ? 0.64 + Math.sin(t * 11.0) * 0.03 : 0;
 
-    const targetLX =
+    // Exact 3D directional pointing gesture ("tá bem ali!")
+    let pointBlend = 0;
+    let pointLocalX = 0;
+    let pointLocalY = 0.72;
+    let pointLocalZ = 0.68;
+    if (pointTimer > 0 && pointTarget && !isHolding) {
+      pointTimer = Math.max(0, pointTimer - dt);
+      const u = 1 - pointTimer / Math.max(0.1, pointDuration);
+      // Fast rise, steady hold, smooth ease back down
+      pointBlend = u < 0.14 ? u / 0.14 : u > 0.84 ? (1 - u) / 0.16 : 1;
+      const dx = pointTarget.x - root.position.x;
+      const dy = pointTarget.y - (root.position.y + 0.62);
+      const dz = pointTarget.z - root.position.z;
+      const cosY = Math.cos(-root.rotation.y);
+      const sinY = Math.sin(-root.rotation.y);
+      const lx = dx * cosY + dz * sinY;
+      const lz = -dx * sinY + dz * cosY;
+      const len = Math.hypot(lx, dy, lz) || 1;
+      const pulse = Math.sin(t * 5.5) * 0.055;
+      const reachDist = 0.88 + pulse;
+      pointLocalX = (lx / len) * reachDist + (pointHand === 'right' ? 0.18 : -0.18);
+      pointLocalY = Math.max(0.30, Math.min(1.38, 0.68 + (dy / len) * reachDist));
+      pointLocalZ = (lz / len) * reachDist + 0.10;
+
+      // Position and orient the minimalist ink pointing cue straight from her pointing hand toward the target!
+      pointCueGroup.visible = true;
+      pointCueMat.opacity = 0.88 * pointBlend;
+      pointCueGroup.position.set(pointLocalX, pointLocalY, pointLocalZ);
+      pointCueGroup.lookAt(pointTarget.x, pointTarget.y, pointTarget.z);
+      if (pointTimer === 0) {
+        pointTarget = null;
+        pointCueGroup.visible = false;
+      }
+    } else if (pointCueGroup.visible) {
+      pointCueGroup.visible = false;
+    }
+
+    let targetLX =
       -THREE.MathUtils.lerp(handBaseX, 0.24, reachL) - kickProgress * 0.14;
-    const targetRX =
+    let targetRX =
       THREE.MathUtils.lerp(handBaseX, reachHands === 'both' ? 0.24 : 0.12, reachR) +
       waveSwayR +
       drawOffsetX +
       kickProgress * 0.14;
-    const targetLY =
+    let targetLY =
       THREE.MathUtils.lerp(handBaseY + handFloatL, reachTargetY, reachL) + kickProgress * 0.16;
-    const targetRY =
+    let targetRY =
       THREE.MathUtils.lerp(handBaseY + handFloatR, reachTargetY, reachR) +
       waveLiftR +
       drawOffsetY +
       kickProgress * 0.16;
-    const targetLZ =
+    let targetLZ =
       handBaseZ + handSwing + speedLagZ + turnTrailZ + reachL * 0.44;
-    const targetRZ =
+    let targetRZ =
       handBaseZ - handSwing + speedLagZ - turnTrailZ + reachR * 0.46 + drawOffsetZ + (waveTimer > 0 ? 0.12 : 0);
+
+    if (pointBlend > 0.01) {
+      if (pointHand === 'left') {
+        targetLX = THREE.MathUtils.lerp(targetLX, pointLocalX, pointBlend);
+        targetLY = THREE.MathUtils.lerp(targetLY, pointLocalY, pointBlend);
+        targetLZ = THREE.MathUtils.lerp(targetLZ, pointLocalZ, pointBlend);
+      } else {
+        targetRX = THREE.MathUtils.lerp(targetRX, pointLocalX, pointBlend);
+        targetRY = THREE.MathUtils.lerp(targetRY, pointLocalY, pointBlend);
+        targetRZ = THREE.MathUtils.lerp(targetRZ, pointLocalZ, pointBlend);
+      }
+    }
 
     const handDamp = isHolding || reachProgress > 0.05 || isDrawing ? 14.0 : 8.2;
     leftHand.position.x += (targetLX - leftHand.position.x) * damp(handDamp, dt);
@@ -1986,16 +2250,21 @@ export function createCharacter(scene, platformRadius, props) {
     hop,
     spin,
     waveHand,
+    pointAt,
     startleHop,
     spinJoy,
     curiousNod,
     setPeekingDown,
+    setCrouching,
+    setRunning,
     setSpeedMultiplier,
     glanceAt,
     getMood: () => mood,
     getYaw: () => root.rotation.y,
     isMoving: () => isMoving,
     isSitting: () => isSitting,
+    isCrouching: () => isCrouching || crouchAmount > 0.25,
+    isRunning: () => isRunning || runBlend > 0.35,
     isDrawing: () => isDrawing,
     isHoldingBall: () => holdingItem === 'ball',
     isHoldingItem: () => Boolean(holdingItem),
